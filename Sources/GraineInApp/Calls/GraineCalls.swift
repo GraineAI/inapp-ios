@@ -181,6 +181,8 @@ public final class GraineCalls: NSObject, ObservableObject {
      * is on, at idle, and for a ring declined or missed (the state's reason says so).
      */
     @Published public private(set) var endCause: GraineCallEndCause?
+    /// What the SDK's call screen says in the place of "Call failed" while this call's end shows; nil: those words.
+    @Published private(set) var endNotice: String?
     /**
      * Calls start on the loudspeaker: `true` (the default) — unless a headset,
      * a car or AirPlay is the route. `speakerOn` then follows the real route;
@@ -433,7 +435,9 @@ public final class GraineCalls: NSObject, ObservableObject {
      * which configured agent to call (`GraineInApp.configure(_:name:)`); nil
      * is the default. Returns the call's id, or nil when a call is already
      * live (one at a time) or no agent has that name. Asks for the microphone
-     * first if the app does not hold it.
+     * first if the app does not hold it. On the iPhone Simulator, which holds
+     * no call, the call ends `failed` at once and says that calls need a real
+     * iPhone.
      */
     @discardableResult
     public func startCall(reason: String? = nil, variables: [String: Any] = [:], agent: String? = nil) -> String? {
@@ -453,12 +457,12 @@ public final class GraineCalls: NSObject, ObservableObject {
         let own = GraineCalls.maskedVariables(variables)
         // The same shape on every platform ("call_" and a lowercase UUID), so a server sees one kind of id: the prepared
         // call's, when this is the call prepareCall got ready (it dials at once); else the one the agent's warm grant was
-        // asked for (the call then mints at the telephony gateway); else a new one.
-        let id = target.preparedCallId(reason: reason, own: own) ?? target.nextCallId() ?? GraineInApp.newCallId()
+        // asked for (the call then mints at the telephony gateway); else a new one. Nothing is minted on the simulator.
+        let id = (SimulatorCalls.here ? nil : target.preparedCallId(reason: reason, own: own) ?? target.nextCallId()) ?? GraineInApp.newCallId()
         let uuid = UUID()
         endWebViewCall()
         // CallKit activates the call's audio only when the app is not holding the session itself.
-        releaseAudioSessionForCallKit()
+        if !SimulatorCalls.here { releaseAudioSessionForCallKit() }
         settleItem?.cancel()
         settleItem = nil
         freshCallAudio()
@@ -478,6 +482,14 @@ public final class GraineCalls: NSObject, ObservableObject {
         resetConnection()
         transition(.outgoing(id: id))
 
+        if SimulatorCalls.here {
+            // After the caller has the call's id, as every other end comes.
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.callUUID == uuid, self.machine.state == .connecting else { return }
+                self.failOnSimulator()
+            }
+            return id
+        }
         let proceed: (Bool) -> Void = { [weak self] granted in
             guard let self = self, self.callUUID == uuid, self.machine.state == .connecting else { return }
             if granted {
@@ -507,7 +519,7 @@ public final class GraineCalls: NSObject, ObservableObject {
      * four minutes old, nothing is sent. Nothing is dialled and nothing is
      * billed until `startCall`. It does nothing without the GraineInAppRTC
      * module, when calls use the WebSocket, before the agent's configuration
-     * has loaded, or while a call is ringing or live.
+     * has loaded, while a call is ringing or live, or on the iPhone Simulator.
      *
      * The prepared call is let go, quietly, when the app goes to the
      * background, the customer changes (identify, sign-out, their memory
@@ -521,7 +533,7 @@ public final class GraineCalls: NSObject, ObservableObject {
      */
     public func prepareCall(reason: String? = nil, variables: [String: Any] = [:], agent: String? = nil) {
         onMain {
-            guard !self.machine.state.isLive, let target = self.resolveAgent(named: agent) else { return }
+            guard !SimulatorCalls.here, !self.machine.state.isLive, let target = self.resolveAgent(named: agent) else { return }
             target.prepareNextCall(reason: reason, own: GraineCalls.maskedVariables(variables))
         }
     }
@@ -551,7 +563,9 @@ public final class GraineCalls: NSObject, ObservableObject {
      * Report an agent's call from a VoIP push your own PKPushRegistry received.
      * Reported to CallKit at once — before `completion` runs, as iOS requires —
      * even when the payload is not usable or a call is already live (then it
-     * is ended at once, and a live call is never disturbed).
+     * is ended at once, and a live call is never disturbed). On the iPhone
+     * Simulator, which holds no call, the ring ends `failed` at once and says
+     * that calls need a real iPhone.
      */
     public func reportIncomingCall(payload: [AnyHashable: Any], completion: (() -> Void)? = nil) {
         guard Thread.isMainThread else {
@@ -615,10 +629,12 @@ public final class GraineCalls: NSObject, ObservableObject {
             // the app ends with no sound (10 Nov 2026, booked calls ringing an app that was closed). Set here — the
             // category only: nothing is activated and no microphone is taken before the answer; the app's own mode
             // comes back when the call ends (releaseCall → restoreAudioSession).
-            configureAudioSession()
-            prepareRing(call, agent: ringer)
+            if !SimulatorCalls.here {
+                configureAudioSession()
+                prepareRing(call, agent: ringer)
+            }
         }
-        provider.reportNewIncomingCall(with: uuid, update: callUpdate(name: name)) { [weak self] error in
+        let reported: (Error?) -> Void = { [weak self] error in
             DispatchQueue.main.async {
                 defer { completion?() }
                 guard let self = self else { return }
@@ -635,6 +651,7 @@ public final class GraineCalls: NSObject, ObservableObject {
                     return
                 }
                 guard let call = ringing, self.callUUID == uuid, self.machine.state == .ringing else { return }
+                if SimulatorCalls.here { return self.failOnSimulator() }
                 if let error = error {
                     // CallKit would not ring it (Do Not Disturb, a block list): nobody heard it.
                     GraineLog.warning("CallKit did not ring the agent's call: \(GraineInApp.describe(error))")
@@ -645,6 +662,11 @@ public final class GraineCalls: NSObject, ObservableObject {
                 if call.hosted { self.outcomeReporter.send(HostedOutcome.ringing(callId: call.callId), via: ringer) }
                 self.notifyListeners { $0.onIncomingCall(call) }
             }
+        }
+        if SimulatorCalls.here {
+            reported(nil)
+        } else {
+            provider.reportNewIncomingCall(with: uuid, update: callUpdate(name: name), completion: reported)
         }
     }
 
@@ -914,6 +936,18 @@ public final class GraineCalls: NSObject, ObservableObject {
                 self.transition(.failed("The call could not be placed: \(GraineInApp.describe(error))"))
             }
         }
+    }
+
+    /**
+     * The simulator holds no call (Core/SimulatorCalls.swift): this one,
+     * placed or ringing, ends `failed` and says why — to the app, on the call
+     * screen and in the log. CallKit, the microphone and the call's audio were
+     * never asked for it. Main thread.
+     */
+    private func failOnSimulator() {
+        GraineLog.warning("Calls: \(SimulatorCalls.failure)")
+        endNotice = SimulatorCalls.status
+        transition(.failed(SimulatorCalls.failure))
     }
 
     /// Open the conversation. The audio starts when CallKit activates the session.
@@ -1266,7 +1300,8 @@ public final class GraineCalls: NSObject, ObservableObject {
             self?.transition(.settle)
         }
         settleItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + GraineCalls.settleSeconds, execute: item)
+        let seconds = endNotice == nil ? GraineCalls.settleSeconds : SimulatorCalls.holdSeconds
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
     /// Idle again: nothing of the last call is shown.
@@ -1282,6 +1317,7 @@ public final class GraineCalls: NSObject, ObservableObject {
         if reason != nil { reason = nil }
         resetConnection()
         if endCause != nil { endCause = nil }
+        if endNotice != nil { endNotice = nil }
         if hosted { hosted = false }
         if agent != nil { agent = nil }
         callAgent = nil
@@ -1307,6 +1343,7 @@ public final class GraineCalls: NSObject, ObservableObject {
         deactivationItem = nil
         routeSettlesAt = nil
         if endCause != nil { endCause = nil }
+        if endNotice != nil { endNotice = nil }
         if !speakerChosen, speakerOn != speakerByDefault { speakerOn = speakerByDefault }
     }
 

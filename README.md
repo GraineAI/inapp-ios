@@ -15,7 +15,7 @@ In Xcode: **File → Add Package Dependencies…**, enter
 your app target. In a `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.15.7")
+.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.15.8")
 ```
 
 Integration guide: https://www.graine.ai/docs/in-app/ios
@@ -578,6 +578,11 @@ the phone's time zone), `.tooManyPending`, `.rateLimited` (with
 returns the call's id (nil while another call is live). The agent hears
 `who_called = "customer"` and `call_reason`.
 
+**Test calls on a real iPhone.** The iPhone Simulator has no call screen and ends
+every call as it starts, so the SDK places none there: a call, or a ring, ends
+`.failed` at once with "Calls need a real iPhone: …", and `GraineCallView` says
+the same (0.15.8). Chat, the voice bar and booking a call work there.
+
 **The agent rings the customer**: your server sends a VoIP push (APNs headers
 `apns-push-type: voip`, `apns-topic: <your bundle id>.voip`) with string keys:
 
@@ -692,7 +697,7 @@ canceller runs on the call. It is its own package, so an app that does not add
 it never downloads it, and `GraineInApp` keeps no dependencies:
 
 ```swift
-.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.15.7")
+.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.15.8")
 ```
 
 In Xcode, add `https://github.com/GraineAI/inapp-ios-rtc` and its
@@ -701,8 +706,8 @@ both lines name the repository and the tag, because the CocoaPods registry takes
 no new versions:
 
 ```ruby
-pod 'GraineInApp', :git => 'https://github.com/GraineAI/inapp-ios.git', :tag => '0.15.7'
-pod 'GraineInAppRTC', :git => 'https://github.com/GraineAI/inapp-ios-rtc.git', :tag => '0.15.7'
+pod 'GraineInApp', :git => 'https://github.com/GraineAI/inapp-ios.git', :tag => '0.15.8'
+pod 'GraineInAppRTC', :git => 'https://github.com/GraineAI/inapp-ios-rtc.git', :tag => '0.15.8'
 ```
 
 **One `Info.plist` entry, and nothing else**: `NSCameraUsageDescription`. WebRTC

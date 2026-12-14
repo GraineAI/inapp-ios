@@ -127,7 +127,7 @@ struct GraineCallScreen: View {
             name: name, muted: calls.muted, speakerOn: calls.speakerOn, agentSpeaking: calls.agentSpeaking,
             // Until the call reports a level, the voice moves with `agentSpeaking`.
             agentLevel: calls.agentLevelHeard ? calls.agentLevel : nil,
-            caption: calls.caption, connectedAt: calls.connectedAt, ending: ending
+            caption: calls.caption, connectedAt: calls.connectedAt, ending: ending, notice: calls.endNotice
         )
     }
 
@@ -166,6 +166,8 @@ struct CallScreenState: Equatable {
     var caption: GraineCaption? = nil
     var connectedAt: Date? = nil
     var ending: CallEnding = .normal
+    /// What the ended call says in the place of "Call failed" (GraineCalls.endNotice); nil: the design's words.
+    var notice: String? = nil
     /// Whether the chat can be opened during this call. This SDK holds the chat down during a native call, so never.
     var transcript = false
 }
@@ -454,7 +456,8 @@ struct CallScreenCanvas: View {
     }
 
     private func words(elapsedMs: Double?) -> String {
-        CallScreen.statusWords(call, state.moment, elapsedMs: elapsedMs, muted: state.muted, speaking: state.agentSpeaking, ending: state.ending)
+        CallScreen.statusWords(call, state.moment, elapsedMs: elapsedMs, muted: state.muted, speaking: state.agentSpeaking,
+                               ending: state.ending, notice: state.notice)
     }
 
     // MARK: The avatar

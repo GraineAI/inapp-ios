@@ -188,15 +188,17 @@ extension CallScreen {
     /**
      * The status line for a moment (theme.ts `callStatusWords()`): the brand's
      * words for each moment; on a call that ended badly "Call failed" or
-     * "Declined"; on the call the timer (" · Muted" while muted), else
-     * "Muted", "Speaking" while the agent's line arrives, "Listening".
+     * "Declined" — or, in their place, what the SDK has to say about that end
+     * (`notice`: GraineCalls.endNotice); on the call the timer (" · Muted"
+     * while muted), else "Muted", "Speaking" while the agent's line arrives,
+     * "Listening".
      */
     static func statusWords(_ call: GraineCallTokens, _ moment: CallMoment, elapsedMs: Double? = nil,
-                            muted: Bool = false, speaking: Bool = false, ending: CallEnding = .normal) -> String {
+                            muted: Bool = false, speaking: Bool = false, ending: CallEnding = .normal, notice: String? = nil) -> String {
         let st = call.statusText
         switch moment {
         case .missed: return st.missed
-        case .ended: return ending == .failed ? "Call failed" : ending == .declined ? "Declined" : st.ended
+        case .ended: return notice ?? (ending == .failed ? "Call failed" : ending == .declined ? "Declined" : st.ended)
         case .scheduled: return st.scheduled
         case .incoming: return st.ringing
         case .outgoing: return st.outgoing

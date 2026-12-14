@@ -1,3 +1,18 @@
+## 0.15.8
+
+- **On the iPhone Simulator, a call says that calls need a real iPhone.** Apple's Simulator has no call screen: it ends
+  every call a moment after it starts, and an app that had placed one could close a few seconds later. The SDK now asks
+  the Simulator for none. `startCall(...)` returns the call's id, as on an iPhone, and the call ends at once:
+  `onCallOutcome` hears `.failed("Calls need a real iPhone: the iOS Simulator has no call screen and ends every call as
+  it starts.")`, `GraineCallView` says "Calls need a real iPhone" for four seconds, and the log says why. The microphone
+  is not asked for, and nothing is sent.
+- **A ring there ends the same way**, for an app that hands one over itself (`reportIncomingCall(payload:)`). It used to
+  end as `declined`, though nobody had declined it.
+- **`prepareCall(...)` does nothing on the Simulator**: there is no call to get ready for.
+- **Nothing changes on an iPhone.** On the Simulator, chat, the voice bar, the agent's components and booking a call work
+  as before.
+- Nothing to change in your app. Update `GraineInAppRTC` beside `GraineInApp`, both to 0.15.8.
+
 ## 0.15.7
 
 - **A user who signs out is signed out on this phone, even after the app restarts or is installed again.** The SDK now
