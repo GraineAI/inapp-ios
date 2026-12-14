@@ -112,6 +112,11 @@ struct DeviceRegistration: Equatable {
     func save(_ defaults: UserDefaults, agent: String = GraineAgentRegistry.defaultName) {
         defaults.set(["f": fingerprint, "at": at.timeIntervalSince1970], forKey: DeviceRegistration.storageKey(agent: agent))
     }
+
+    /// What was sent holds no more (a sign-out took the links it made): the next registration is due.
+    static func forget(_ defaults: UserDefaults, agent: String = GraineAgentRegistry.defaultName) {
+        defaults.removeObject(forKey: storageKey(agent: agent))
+    }
 }
 
 /**

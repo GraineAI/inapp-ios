@@ -10,6 +10,12 @@ import Foundation
  * connected waits and goes when it is (never shown and silently lost), and an
  * agent turn ends on its end marker, so each reply is its own bubble.
  *
+ * THE AGENT'S OPENING FIRST (DESIGN.md): every connection opens with the agent
+ * — its welcome, a first message its model writes, or the history that stands
+ * in for one. Until that is over, two seconds at most, what the customer says
+ * waits (`holding`), typed while the chat connected or just after it did; then
+ * it goes, in order.
+ *
  * Each connect is a new conversation for the agent — a fresh ticket and
  * `init`, the screen and the identity as they are now — while the transcript
  * on screen stays. A server that closes the conversation itself (the agent
@@ -153,6 +159,9 @@ final class ChatConnection {
     private var attempt = 0
     private var openTimer: CallTimer?
     private var pingTimer: CallTimer?
+    /// The agent's opening is not over: what the customer says waits in the queue until it is (`sendHeld`).
+    private var holding = false
+    private var holdTimer: CallTimer?
     private var retryTimer: CallTimer?
     private var replyTimer: CallTimer?
     private var queue: [(id: String, text: String)] = []
@@ -280,12 +289,17 @@ final class ChatConnection {
             retryTimer?.cancel()
             retryTimer = nil
             attempt = 0
-            if phase == .idle && !paused { connect() }
+            if phase == .idle && !paused {
+                connect()
+            } else if phase == .open && !holding {
+                // Connected already: they go now. Until the agent's opening is over, they wait for it with the rest.
+                flushQueue()
+            }
             onEvent(.changed)
         }
     }
 
-    /// A customer turn. Shown at once; sent now, or as soon as the chat is connected.
+    /// A customer turn. Shown at once; sent now, or as soon as the chat is connected and the agent's opening over.
     func send(_ text: String) {
         scheduler.run { [self] in
             let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -315,7 +329,8 @@ final class ChatConnection {
     /**
      * The customer answered a component: the structured answer and the
      * sentence, as the web chat sends them — the first is for the record, the
-     * second moves the conversation. Offline, the sentence waits like any message.
+     * second moves the conversation. Offline, or until the agent's opening is
+     * over, the sentence waits like any message.
      */
     func submitWidget(widgetId: String, data: [String: Any], summary: String) {
         scheduler.run { [self] in
@@ -451,6 +466,11 @@ final class ChatConnection {
                 switch outcome {
                 case let .ticket(ticket, wsUrl):
                     self.openSocket(session: session, ticket: (ticket, wsUrl), variables: variables, mine: mine)
+                case .direct(let status) where status == 429:
+                    // BUSY — the ticket route's rate limit, or the workspace's chats at their cap: the direct socket is
+                    // refused too where the ticket's proof is required, and under load it is one more connection for
+                    // nothing. This try fails; the reconnect ladder waits and asks again.
+                    self.failedToOpen("Graine is busy right now — trying again shortly.")
                 case .direct:
                     // Any other non-2xx — a 503 says tickets are not offered here — or a network error: the direct socket.
                     self.openSocket(session: session, ticket: nil, variables: variables, mine: mine)
@@ -514,12 +534,30 @@ final class ChatConnection {
         attempt = 0
         transport = via
         wasOnline = true
+        // THE AGENT'S OPENING FIRST: what the customer says now waits for it, and then goes, in order. Sent at once, it
+        // reached Graine before the welcome was said, and the welcome came back under the customer's first line as if
+        // it answered it (a client's app, 10 Dec 2026: "hello", then the welcome, then the reply). Held before anyone
+        // hears that the chat is connected: what an app sends as it hears that waits too.
+        holding = true
+        holdTimer = scheduler.after(ChatWire.openingWaitSeconds) { [weak self] in
+            guard let self = self, mine == self.generation else { return }
+            self.sendHeld()
+        }
         write(CallWire.initFrame(variables: variables))
         // A screen set before the chat opened is the whole context for the agent's first words.
         if let frame = setup.contextFrame(), let text = CallWire.appContextFrame(frame) { write(text) }
         schedulePing()
         setStatus(.connected)
         onEvent(.opened(via))
+    }
+
+    /// The agent's opening is over — an end marker, with words before it or on its own (the agent opens with nothing), or
+    /// a history — or its wait ran out: what waited goes, in order. Once per connection.
+    private func sendHeld() {
+        guard holding else { return }
+        holding = false
+        holdTimer?.cancel()
+        holdTimer = nil
         flushQueue()
     }
 
@@ -607,9 +645,11 @@ final class ChatConnection {
         generation += 1
         let wasOpen = phase == .open
         phase = .idle
-        for timer in [openTimer, pingTimer, retryTimer, replyTimer] { timer?.cancel() }
+        for timer in [openTimer, pingTimer, retryTimer, replyTimer, holdTimer] { timer?.cancel() }
         openTimer = nil
         pingTimer = nil
+        holdTimer = nil
+        holding = false
         retryTimer = nil
         replyTimer = nil
         for timer in timers.values { timer.cancel() }
@@ -734,11 +774,14 @@ final class ChatConnection {
             if !chunk.text.isEmpty {
                 if transcript.agentChunk(chunk.text, now: setup.now()).began { quickReplies = [] }
                 agentTyping = false
-                stopAwaiting()
+                answered()
             } else if chunk.startsTurn {
                 agentTyping = true
             }
-            if chunk.endsTurn { endAgentTurn() }
+            if chunk.endsTurn {
+                endAgentTurn()
+                sendHeld()
+            }
             onEvent(.changed)
         case .beginningOfStream:
             agentTurnStarts()
@@ -746,11 +789,12 @@ final class ChatConnection {
             onEvent(.changed)
         case .endOfStream:
             endAgentTurn()
+            sendHeld()
             onEvent(.changed)
         case .widget(let widget):
             // A component can be the agent's first act on a connection: it says which conversation this is, as words do.
             transcript.agentBegan()
-            stopAwaiting()
+            answered()
             onEvent(.changed)
             onEvent(.widget(widget))
         case .widgetPending(let hint):
@@ -764,6 +808,8 @@ final class ChatConnection {
                 quickReplies = []
                 onEvent(.changed)
             }
+            // The history stands in for a welcome: nothing more is waited for.
+            sendHeld()
         case .quickReplies(let replies):
             // An empty list takes them away; offered after the conversation ended, they are nobody's to tap.
             if replies.isEmpty {
@@ -792,12 +838,19 @@ final class ChatConnection {
         quickReplies = []
         if let done = transcript.agentTurnEnded() { onEvent(.agentTurnEnded(done)) }
         transcript.agentBegan()
+        if holding { transcript.openingBegan() }
     }
 
     private func endAgentTurn() {
         agentTyping = false
-        stopAwaiting()
+        answered()
         if let done = transcript.agentTurnEnded() { onEvent(.agentTurnEnded(done)) }
+    }
+
+    /// The agent said something: the reply the customer waited for — unless it is the opening, which answers nobody. What
+    /// went out while that was still being written (it took longer than the wait) is still to be answered.
+    private func answered() {
+        if !transcript.inOpening { stopAwaiting() }
     }
 
     /// Answered within six seconds on every path: the runtime is blocked on it.
@@ -826,7 +879,7 @@ final class ChatConnection {
     private func say(_ words: String) {
         // The customer has moved on — past the replies the agent suggested, and past a conversation that had ended.
         freshConversation()
-        if phase == .open {
+        if phase == .open && !holding {
             _ = transcript.customerSaid(words, delivery: .sent, now: setup.now())
             write(ChatWire.textFrame(words))
             startAwaiting()
@@ -838,6 +891,8 @@ final class ChatConnection {
             for dropped in queue.prefix(queue.count - ChatWire.queueLimit) { transcript.setDelivery(dropped.id, .failed) }
             queue.removeFirst(queue.count - ChatWire.queueLimit)
         }
+        // Held for the agent's opening on an open connection: it goes with the rest once that is over.
+        if phase == .open { return }
         wanted = true
         guard !paused else { return }
         if retryTimer != nil {

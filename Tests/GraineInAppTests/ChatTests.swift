@@ -110,13 +110,25 @@ import Testing
     @Test func theCustomerSpeakingEndsWhateverTheAgentWasSaying() {
         var t = ChatTranscript()
         t.agentChunk("Let me", now: now)
-        let mine = t.customerSaid("stop", delivery: .sending, now: now)
+        let mine = t.customerSaid("stop", delivery: .sent, now: now)
         #expect(t.turns[0].live == false)
-        #expect(mine.delivery == .sending)
-        t.setDelivery(mine.id, .sent)
-        #expect(t.turns[1].delivery == .sent)
+        #expect(mine.delivery == .sent)
         t.agentChunk("Sure", now: now)
-        #expect(t.turns.count == 3)
+        #expect(t.turns.map(\.text) == ["Let me", "stop", "Sure"])
+    }
+
+    /// It has reached nobody yet: the agent goes on above it, in the same bubble.
+    @Test func aLineStillToGoLeavesWhatTheAgentIsSayingWhole() {
+        var t = ChatTranscript()
+        t.agentChunk("Hi! ", now: now)
+        let mine = t.customerSaid("hello", delivery: .sending, now: now)
+        #expect(t.turns[0].live && mine.delivery == .sending)
+        t.agentChunk("I'm Asha.", now: now)
+        #expect(t.agentTurnEnded()?.text == "Hi! I'm Asha.")
+        t.setDelivery(mine.id, .sent)
+        t.agentChunk("How can I help?", now: now)
+        #expect(t.turns.map(\.text) == ["Hi! I'm Asha.", "hello", "How can I help?"])
+        #expect(t.turns.map(\.proactive) == [true, false, false])
     }
 
     @Test func theTranscriptIsBounded() {
@@ -166,6 +178,8 @@ final class ChatRig {
     /// Where the app points the SDK: Graine's own platform unless a test says otherwise (an install).
     var baseUrl = "https://www.graine.ai"
     private(set) var events: [ChatConnection.Event] = []
+    /// Hears each event as it happens, as an app's own code would.
+    var heard: (ChatConnection.Event) -> Void = { _ in }
     lazy var chat: ChatConnection = ChatConnection(
         setup: ChatConnection.Setup(
             publishableKey: "pk_test_chat",
@@ -179,16 +193,27 @@ final class ChatRig {
         ),
         network: network,
         scheduler: scheduler,
-        onEvent: { [unowned self] in self.events.append($0) }
+        onEvent: { [unowned self] in
+            self.events.append($0)
+            self.heard($0)
+        }
     )
 
-    /// Open and let the socket come up; forget the opening frames.
+    /// Open and let the socket come up: connected, the agent's opening still to come (what the customer says waits for it).
     @discardableResult
-    func online(clearOpening: Bool = true) -> FakeSocket {
+    func connect() -> FakeSocket {
         chat.open()
         let socket = network.socket!
         socket.open()
-        if clearOpening { socket.clearSent() }
+        return socket
+    }
+
+    /// Connected to an agent that opens with nothing, so its opening is over; the frames sent so far are forgotten.
+    @discardableResult
+    func online() -> FakeSocket {
+        let socket = connect()
+        socket.frame(["type": "end_of_stream"])
+        socket.clearSent()
         return socket
     }
 
@@ -274,6 +299,16 @@ final class ChatRig {
         #expect(rig.chat.transcript.turns.last?.live == false, "a marker frame of its own closes the open turn too")
     }
 
+    @Test func aBusyTicketRouteFailsTheTryAndNeverOpensTheDirectSocket() throws {
+        // Capacity review, 10 Dec 2026: a 429 from the ticket route fell back to the direct socket, which a deployment
+        // requiring the ticket's proof refuses too — one more connection per try, exactly under load.
+        let rig = ChatRig()
+        rig.network.replies["/api/embed/ticket"] = (429, #"{"error":"Too many requests.","code":"rate_limited"}"#)
+        rig.chat.send("hello")
+        #expect(rig.network.sockets.isEmpty, "no direct socket")
+        #expect(rig.chat.transcript.turns.map(\.delivery) == [.sending], "still waiting: the reconnect ladder asks again")
+    }
+
     @Test func aMessageTypedOfflineWaitsAndGoesWhenTheChatIsUp() throws {
         let rig = ChatRig()
         rig.chat.send("first")
@@ -282,6 +317,8 @@ final class ChatRig {
         let socket = try #require(rig.network.socket, "a message connects the chat")
         #expect(rig.network.sockets.count == 1)
         socket.open()
+        #expect(socket.sentTypes == ["init"], "they wait for the agent's opening")
+        rig.scheduler.advance(ChatWire.openingWaitSeconds) // no welcome came: they go
         #expect(socket.sentTypes == ["init", "text", "text"])
         #expect(Array(socket.sent.suffix(2)) == [ChatWire.textFrame("first"), ChatWire.textFrame("second")])
         #expect(rig.chat.transcript.turns.map { $0.delivery } == [.sent, .sent])
@@ -321,6 +358,7 @@ final class ChatRig {
         rig.chat.retry()
         #expect(rig.chat.transcript.turns.last?.delivery == .sending)
         rig.network.socket!.open()
+        rig.scheduler.advance(ChatWire.openingWaitSeconds) // no welcome came: it goes
         #expect(rig.network.socket!.sent.contains(ChatWire.textFrame("are you there?")))
         #expect(rig.chat.transcript.turns.last?.delivery == .sent)
         _ = waited
@@ -349,6 +387,7 @@ final class ChatRig {
         #expect(rig.chat.transcript.turns.isEmpty)
         let socket = try #require(rig.network.socket)
         socket.open()
+        rig.scheduler.advance(ChatWire.openingWaitSeconds) // no welcome came: it goes
         #expect(socket.sent.contains(ChatWire.textFrame("typed offline")), "a clear dropped what was waiting to go")
         #expect(rig.chat.transcript.turns.isEmpty, "sent, not put back on the screen")
     }
@@ -494,6 +533,7 @@ final class ChatRig {
         socket.open()
         socket.clearSent()
         socket.frame(["type": "widget", "widget": ["widget_id": "w7", "kind": "choices"]])
+        socket.frame(["type": "end_of_stream"]) // the agent's opening was the component
         #expect(heard.widgets.first?["widget_id"] as? String == "w7")
         let shown = try #require(rig.graine.componentFrame)
         #expect(GraineInApp.componentId(shown) == "w7")

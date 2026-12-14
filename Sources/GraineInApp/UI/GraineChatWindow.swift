@@ -1101,14 +1101,16 @@ struct GraineChatWindow: View {
         .accessibilityHidden(true)
     }
 
-    /// "Waiting for connection…" under a message the connection has not taken; "Not sent · Tap to retry" once it gave up.
+    /// "Waiting for connection…" under a message with no connection to go on; "Not sent · Tap to retry" once it gave up.
     @ViewBuilder
     private func statusLine(_ turn: GraineChatTurn) -> some View {
         let t = tokens
         let font = ty.body(t.font.scale.caption, t.font.weights.body)
         switch turn.delivery {
         case .sending:
-            Text("Waiting for connection…").font(font).foregroundColor(.graineHex(chat.wallpaper.textMuted))
+            if let words = ChatWindowRules.waitingLine(status: status) {
+                Text(words).font(font).foregroundColor(.graineHex(chat.wallpaper.textMuted))
+            }
         case .failed:
             Button(action: onRetry) {
                 HStack(spacing: 4) {

@@ -142,6 +142,8 @@ private func whose(_ ticket: [String: Any]?) -> String? {
 
         let next = try #require(rig.network.socket)
         next.open()
+        #expect(!next.sent.contains(ChatWire.textFrame("I need help with my order")), "held for the agent's opening")
+        rig.scheduler.advance(ChatWire.openingWaitSeconds) // no welcome came: it goes
         #expect(next.sent.contains(ChatWire.textFrame("I need help with my order")), "sent on the user's connection")
         #expect(rig.graine.chat.turns.map(\.delivery) == [.sent])
     }
@@ -288,6 +290,7 @@ private func whose(_ ticket: [String: Any]?) -> String? {
         let socket = try #require(rig.network.socket)
         #expect(whose(tickets(rig).last) == "P-2")
         socket.open()
+        rig.scheduler.advance(ChatWire.openingWaitSeconds) // no welcome came: they go
         #expect(socket.sent.filter { $0.contains(#""type":"text""#) } == [ChatWire.textFrame("Hello?"), ChatWire.textFrame("Anyone?")], "in the order typed")
         #expect(rig.chat.transcript.turns.map(\.delivery) == [.sent, .sent])
     }

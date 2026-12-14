@@ -22,12 +22,12 @@ import Security
 public struct GraineIdentitySettings: Equatable, Sendable {
     /// `user_id` (the default), `email`, `phone`, or a custom trait such as `patient_id`.
     public let field: String
-    /// How many devices one customer's memory may be used from (1–5, default 2).
+    /// How many devices one customer's memory may be used from (1–10, default 2).
     public let devicesPerUser: Int
 
     public init(field: String = "user_id", devicesPerUser: Int = 2) {
         self.field = IdentityRules.normaliseField(field) ?? "user_id"
-        self.devicesPerUser = min(5, max(1, devicesPerUser))
+        self.devicesPerUser = min(10, max(1, devicesPerUser))
     }
 
     /// What applies when the session says nothing (an older server): `user_id`, two devices.
@@ -178,6 +178,19 @@ enum IdentityRules {
      * through it: a sign-out, the chat starting over, a memory choice, a
      * request that waited for the session.
      */
+    /// Who an agent has signed in on this install, as it is kept across launches (`GraineInApp.settleSignIn`): one-way, never the value.
+    static func signedInKey(field: String, value: String) -> String {
+        let normalised = normalisedValue(field: field, value: value) ?? value
+        let digest = SHA256.hash(data: Data(("graine:signed-in:v1\n" + field + "\n" + normalised).utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// An agent's own name for what it keeps on the device: its server and key, one-way.
+    static func agentKey(baseUrl: String, publishableKey: String) -> String {
+        let digest = SHA256.hash(data: Data((baseUrl + "\n" + publishableKey).utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func sameCustomer(field: String?, _ a: String?, _ b: String?) -> Bool {
         if a == b { return true }
         guard let field = field, let a = a, let b = b, let key = normalisedValue(field: field, value: a) else { return false }
@@ -271,6 +284,24 @@ final class MemoryInstallIdStore: InstallIdStore {
         if failWrites { return false }
         value = id
         return true
+    }
+}
+
+/// What an agent keeps across launches, by account name, in memory: for an agent built on a memory install id (tests).
+final class KeptInMemory {
+    private var stores: [String: MemoryInstallIdStore] = [:]
+    /// A Keychain that refuses every write.
+    var failWrites = false
+    private let lock = NSLock()
+
+    func store(_ account: String) -> InstallIdStore {
+        lock.lock()
+        defer { lock.unlock() }
+        if let kept = stores[account] { return kept }
+        let made = MemoryInstallIdStore()
+        made.failWrites = failWrites
+        stores[account] = made
+        return made
     }
 }
 
@@ -611,6 +642,13 @@ final class IdentityState {
         lock.lock()
         defer { lock.unlock() }
         return Snapshot(value: resolved, memory: memoryLocked())
+    }
+
+    /// The trait the session named; nil before it arrived.
+    func namedField() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return field
     }
 
     /// The values to sign out, once each.

@@ -402,10 +402,12 @@ private final class FoldRig {
         onEvent: { [unowned self] event in if case .rated(let r) = event { self.rated.append(r) } }
     )
 
+    /// Connected, the agent's opening over: the vectors' steps are a conversation under way.
     func online() -> FakeSocket {
         chat.open()
         let socket = network.socket!
         socket.open()
+        socket.frame(["type": "end_of_stream"])
         socket.clearSent()
         return socket
     }
@@ -609,6 +611,17 @@ private final class FoldRig {
             }
         }
         #expect(seen.count == 10)
+    }
+
+    /// On a connected chat a message waits a moment for the agent's opening: its look and the screen reader say so, never these words.
+    @Test func aWaitingMessageNamesTheConnectionOnlyWhileThereIsNone() throws {
+        #expect(ChatWindowRules.waitingLine(status: .connected) == nil)
+        let without: [GraineChatStatus] = [.idle, .connecting, .reconnecting(attempt: 2), .offline, .failed, .disconnected]
+        for status in without { #expect(ChatWindowRules.waitingLine(status: status) == "Waiting for connection…", "\(status.wire)") }
+        let held = turn(.customer, delivery: .sending)
+        #expect(ChatWindowRules.spoken(held, plain: "Hello", name: "Aria", time: nil) == "You: Hello, waiting to send")
+        let ticks = try tokens(["timestamps": ["show": "group", "ticks": true]])
+        #expect(ChatWindowRules.tick(ticks.timestamps, turn: held) == .clock)
     }
 
     @Test func aBubbleIsOneSpokenElement() {

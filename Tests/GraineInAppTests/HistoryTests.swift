@@ -369,8 +369,9 @@ private func ms(_ d: Date) -> Int64 { Int64((d.timeIntervalSince1970 * 1000).rou
         chat.send("Typed in the tunnel")
         let socket = try #require(network.socket)
         socket.open()
-        #expect(socket.sentTypes.contains("text"), "the waiting message went out on open")
+        #expect(!socket.sentTypes.contains("text"), "the waiting message waits for the agent's opening")
         socket.frame(["type": "history", "turns": [["id": "g1", "role": "assistant", "text": "Hello!", "at": "2026-10-14T05:00:00Z"]], "continued": true])
+        #expect(socket.sentTypes.contains("text"), "the history stands in for a welcome: the waiting message went out")
         #expect(chat.transcript.turns.map { "\($0.restored):\($0.text)" } == ["true:Hello!", "false:Typed in the tunnel"],
                 "the message the history cannot hold yet was lost, or shown twice")
     }

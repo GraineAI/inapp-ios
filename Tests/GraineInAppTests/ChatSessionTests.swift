@@ -57,6 +57,46 @@ private func person(_ value: String?) -> IdentityWire.Fields {
         #expect(sessions(rig).count == 1 && sessions(rig).first?.turns == 2)
     }
 
+    /// Held for the agent's opening (DESIGN.md), a line is said in its connection's session at once — and in the next one's, when that drops before the line went.
+    @Test func aLineHeldForTheOpeningIsInTheSessionOfTheConnectionThatSendsIt() throws {
+        let rig = ChatRig()
+        let first = rig.connect()
+        first.frame(sessionFrame("s-1"))
+        rig.chat.send("Where is my order?")
+        #expect(rig.chat.transcript.turns.map(\.delivery) == [.sending])
+        #expect(rig.chat.transcript.turns.map(\.session) == ["s-1"] && sessions(rig).map(\.id) == ["s-1"], "never a stray session with no id")
+        first.fail("The network went away.")
+        rig.chat.send("Anyone there?")
+        #expect(rig.chat.transcript.turns.map(\.session) == [nil, nil], "neither went: the next connection's to send")
+        let second = try #require(rig.network.socket)
+        #expect(second !== first, "a line typed meanwhile connects at once")
+        second.open()
+        second.frame(sessionFrame("s-2"))
+        says(second, "Welcome!")
+        #expect(rig.chat.transcript.turns.map(\.text) == ["Welcome!", "Where is my order?", "Anyone there?"])
+        #expect(rig.chat.transcript.turns.map(\.session) == ["s-2", "s-2", "s-2"])
+        #expect(sessions(rig).map(\.id) == ["s-2"] && sessions(rig).first?.turns == 3)
+    }
+
+    /// More lines than the opening holds: the oldest is not sent. Tried again after a drop, it is said in the session that sends it.
+    @Test func aLineNotSentDuringTheOpeningIsInTheSessionThatSendsItInTheEnd() throws {
+        let rig = ChatRig()
+        let first = rig.connect()
+        first.frame(sessionFrame("s-1"))
+        for i in 0...ChatWire.queueLimit { rig.chat.send("m\(i)") }
+        #expect(rig.chat.transcript.turns.first?.delivery == .failed)
+        first.fail("The network went away.")
+        #expect(rig.chat.transcript.turns.allSatisfy { $0.session == nil }, "none of them went")
+        rig.scheduler.advance(ChatWire.reconnectDelays[0] + 0.1)
+        let second = try #require(rig.network.socket)
+        second.open()
+        second.frame(sessionFrame("s-2"))
+        rig.chat.retry()
+        says(second, "Welcome!")
+        #expect(rig.chat.transcript.turns.allSatisfy { $0.delivery == .sent && $0.session == "s-2" })
+        #expect(sessions(rig).map(\.id) == ["s-2"])
+    }
+
     @Test func aNewConnectionHasNoSessionUntilItsFrameAndItsTurnsAreItsOwn() throws {
         let rig = ChatRig()
         let first = rig.online()

@@ -15,7 +15,7 @@ In Xcode: **File → Add Package Dependencies…**, enter
 your app target. In a `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.15.6")
+.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.15.7")
 ```
 
 Integration guide: https://www.graine.ai/docs/in-app/ios
@@ -419,7 +419,8 @@ Or draw your own from `graine.chat` (`GraineChat`, an `ObservableObject`):
 `open()` when the customer is in the chat, `send(_:)`, `close()` when they
 leave, `clear()` to empty the screen (the conversation goes on), and `turns`
 (one per message, each reply its own), `status` and `typing`. A message typed while offline is shown at once and sent when the
-chat is back; a dropped connection is made again on its own, then waits for
+chat is back, and one typed before the agent's welcome is over goes right
+after it (its `delivery` is `.sending` until then); a dropped connection is made again on its own, then waits for
 the customer (or `retry()`). `GraineChatView` leaving the screen (or a bar
 showing the chat) does not end the conversation: with no window showing it,
 the chat stays connected for 15 seconds after it left the last screen (or after
@@ -691,14 +692,25 @@ canceller runs on the call. It is its own package, so an app that does not add
 it never downloads it, and `GraineInApp` keeps no dependencies:
 
 ```swift
-.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.15.6")
+.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.15.7")
 ```
 
 In Xcode, add `https://github.com/GraineAI/inapp-ios-rtc` and its
 `GraineInAppRTC` library to the same target as `GraineInApp`. With CocoaPods,
-`pod 'GraineInAppRTC'`. **Nothing else changes**: no code, no `Info.plist`
-entry, no new capability — the calls find the module by themselves. (A build
-that strips code nothing references can call `GraineRTC.install()` at launch.)
+both lines name the repository and the tag, because the CocoaPods registry takes
+no new versions:
+
+```ruby
+pod 'GraineInApp', :git => 'https://github.com/GraineAI/inapp-ios.git', :tag => '0.15.7'
+pod 'GraineInAppRTC', :git => 'https://github.com/GraineAI/inapp-ios-rtc.git', :tag => '0.15.7'
+```
+
+**One `Info.plist` entry, and nothing else**: `NSCameraUsageDescription`. WebRTC
+contains camera code, and App Store processing refuses a build that has it without
+the entry (ITMS-90683); calls are audio only, so say that the camera is never
+turned on. No code and no new capability: the calls find the module by
+themselves. (A build that strips code nothing references can call
+`GraineRTC.install()` at launch.)
 
 - **What the person notices.** The same ring, the same call screen, the same
   "Connecting…". On a weak or changing network the agent's voice holds up

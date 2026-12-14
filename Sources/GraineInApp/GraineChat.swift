@@ -11,10 +11,12 @@ import Foundation
  *
  * The agent sees the screen you describe and runs your actions, as on a call,
  * and the components it draws arrive in the same views (`GraineWidgetView`,
- * the bar). A message typed while the chat is not connected is shown at once
- * and sent when it is; a dropped connection is made again on its own
- * (1, 2, 4, 8, 15 and 15 seconds apart, then `offline` until the customer sends
- * something or you call `retry()`). Each agent reply is its own message.
+ * the bar). A message typed while the chat is not connected, or before the
+ * agent's opening — its welcome — is over, is shown at once and sent then, so
+ * the welcome is never drawn as its answer; a dropped connection is made again
+ * on its own (1, 2, 4, 8, 15 and 15 seconds apart, then `offline` until the
+ * customer sends something or you call `retry()`). Each agent reply is its own
+ * message.
  *
  * One conversation at a time, across every agent the app configured: opening
  * the chat ends any call an assistant bar holds and closes another agent's
@@ -469,6 +471,7 @@ public final class GraineChat: ObservableObject {
         let now = Date()
         if !force, let last = lastUpcomingFetch, now.timeIntervalSince(last) < 10 { return }
         lastUpcomingFetch = now
+        upcomingUsed = true
         let epoch = upcomingEpoch
         graine.listScheduledCalls { [weak self] result in
             guard case .success(let calls) = result else { return }
@@ -484,6 +487,8 @@ public final class GraineChat: ObservableObject {
     private var lastUpcomingFetch: Date?
     /// Moves on with every change of identity: a list fetched for the customer before is not shown.
     private var upcomingEpoch = 0
+    /// The chat, or a list the app draws of its own, has shown booked calls in this launch: whoever signs in has theirs fetched.
+    private var upcomingUsed = false
 
     // MARK: - Past sessions
 
@@ -628,8 +633,9 @@ public final class GraineChat: ObservableObject {
      * connected or connecting for it is closed normally and connected again
      * at once for this one while the customer is in it, else at the next open
      * or message (`ChatConnection.identityChanged`). The booked calls on the
-     * card are the identity's too: gone, and fetched again for this one. So
-     * are the past sessions: cleared, and a page still on its way for the
+     * card are the identity's too: gone, and fetched again for this one — for
+     * a list an app draws of its own (`upcomingCalls`) too, while somebody is
+     * signed in. So are the past sessions: cleared, and a page still on its way for the
      * identity before is never shown.
      */
     func identityChanged(from previous: String?, to current: String?) {
@@ -641,7 +647,7 @@ public final class GraineChat: ObservableObject {
         if !upcomingCalls.isEmpty { upcomingCalls = [] }
         if !cancelling.isEmpty { cancelling = [] }
         if !cancelFailed.isEmpty { cancelFailed = [] }
-        if isOpen { fetchUpcoming(force: true) }
+        if isOpen || (upcomingUsed && current != nil) { fetchUpcoming(force: true) }
         pastGeneration += 1
         pastCursor = nil
         setPastSessions(GrainePastSessions())

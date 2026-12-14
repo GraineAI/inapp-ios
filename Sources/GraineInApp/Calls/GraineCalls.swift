@@ -149,7 +149,8 @@ public final class GraineCalls: NSObject, ObservableObject {
     /**
      * The ring nobody answered, kept after the call is over so a call screen
      * can say "Missed call" and offer `callBack()` — until the customer calls
-     * back, `dismissMissedCall()`, or another call rings or is placed.
+     * back, `dismissMissedCall()`, another call rings or is placed, or the
+     * customer it rang for signs out.
      */
     @Published public private(set) var missedCall: GraineMissedCall?
     /// The road the current call's audio runs on (`.webrtc` or `.websocket`), once decided; nil before.
@@ -744,6 +745,26 @@ public final class GraineCalls: NSObject, ObservableObject {
         }
     }
 
+    /// The customer `agent` had signed in left — signed out, or someone else signed in: the call they missed is not the
+    /// next one's to see or to call back. Another agent's missed call stays. Main thread.
+    func customerLeft(_ agent: GraineInApp) {
+        guard let missed = missedCall, missed.agent == nil || missed.agent == agent.name else { return }
+        missedItem?.cancel()
+        missedCall = nil
+    }
+
+    /// Keep a ring nobody answered, to be called back — for 30 seconds. Main thread.
+    func keepMissed(_ missed: GraineMissedCall) {
+        missedCall = missed
+        missedItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.missedCall?.callId == missed.callId else { return }
+            self.missedCall = nil
+        }
+        missedItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + CallScreen.missedHoldSeconds, execute: item)
+    }
+
     // MARK: - Permissions and setup
 
     /**
@@ -1183,16 +1204,9 @@ public final class GraineCalls: NSObject, ObservableObject {
         guard t.accepted else { return t }
         if case .ended = t.state, let cause = cause, endCause != cause { endCause = cause }
         if case .ended(.missed) = t.state, let id = t.callId {
-            // The ring on this device ran out (or the system dropped it): kept, to be called back — for 30 seconds.
-            missedCall = GraineMissedCall(callId: id, callerName: callerName, reason: incoming?.reason, hosted: incoming?.hosted ?? false,
-                                          agent: callAgent?.name)
-            missedItem?.cancel()
-            let item = DispatchWorkItem { [weak self] in
-                guard let self = self, self.missedCall?.callId == id else { return }
-                self.missedCall = nil
-            }
-            missedItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + CallScreen.missedHoldSeconds, execute: item)
+            // The ring on this device ran out (or the system dropped it).
+            keepMissed(GraineMissedCall(callId: id, callerName: callerName, reason: incoming?.reason, hosted: incoming?.hosted ?? false,
+                                        agent: callAgent?.name))
         }
         // A call that ends while reconnecting is reconnecting no more — said before its end is.
         if case .ended = t.state, isReconnecting { setReconnecting(false) }

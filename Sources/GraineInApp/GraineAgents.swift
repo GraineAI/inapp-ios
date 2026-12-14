@@ -118,6 +118,14 @@ final class GraineAgentRegistry {
 
     // MARK: - Shared by every agent
 
+    /// identify() was called in this process — with someone or with nil: only then has the app said who is signed in now
+    /// (GraineInApp.settleSignIn).
+    var identifyCalled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return identified != nil
+    }
+
     func rememberIdentify(_ traits: [String: Any?]?, memory: Bool?, token: IdentityState.TokenChange = .keep) {
         lock.lock()
         // The token follows the identity as IdentityState keeps it: another person, or nobody, drops it.

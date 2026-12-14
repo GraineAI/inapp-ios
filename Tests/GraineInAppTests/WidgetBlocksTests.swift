@@ -215,6 +215,7 @@ private let canvas: [[String: Any]] = [
         socket.open()
         socket.clearSent()
         socket.frame(frame)
+        socket.frame(["type": "end_of_stream"]) // the agent's opening was the component
         let current = try #require(rig.graine.components.current)
         #expect(current.kind == "blank" && current.blocks.map(\.id) == ["h", "p", "go"])
         #expect(current.blocks[1].imageUrl == "https://www.graine.ai/samples/team.png", "on the agent's origin")

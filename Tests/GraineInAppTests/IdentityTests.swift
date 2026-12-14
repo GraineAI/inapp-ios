@@ -72,7 +72,8 @@ import Testing
     @Test func theSettingIsReadLeniently() {
         #expect(GraineIdentitySettings.parse(["field": " Email ", "devicesPerUser": 3]) == GraineIdentitySettings(field: "email", devicesPerUser: 3))
         #expect(GraineIdentitySettings.parse(["field": "bad field!"])?.field == "user_id")
-        #expect(GraineIdentitySettings.parse(["devicesPerUser": 9])?.devicesPerUser == 5)
+        #expect(GraineIdentitySettings.parse(["devicesPerUser": 9])?.devicesPerUser == 9)
+        #expect(GraineIdentitySettings.parse(["devicesPerUser": 40])?.devicesPerUser == 10)
         #expect(GraineIdentitySettings.parse(["devicesPerUser": 0])?.devicesPerUser == 1)
         #expect(GraineIdentitySettings.parse("user_id") == nil)
         #expect(GraineIdentitySettings.parse(nil) == nil)
@@ -322,6 +323,65 @@ import Testing
         #expect((body["identity"] as? [String: Any])?["value"] as? String == "P-1")
         rig.graine.identify(nil)
         #expect(rig.network.bodies("/api/embed/identity/signout").count == 1, "once")
+    }
+
+    // MARK: - A customer who left is signed out, across launches (a client's app, 10 Dec 2026)
+    // The SDK holds the identity in memory for one launch: a customer who signed out while the app was closed, or whose
+    // sign-out never got through, stayed linked to the phone and kept being rung for their booked calls.
+
+    @Test func aCustomerWhoLeftWhileTheAppWasClosedIsSignedOutWhenTheAppSaysNobodyIsSignedIn() throws {
+        let phone = KeptInMemory()
+        let first = PlatformRig(kept: phone)
+        defer { first.sandbox.clean() }
+        first.session()
+        first.graine.identify(["user_id": "P-1"])
+        #expect(first.network.bodies("/api/embed/identity/signout").isEmpty, "signing in signs nobody out")
+
+        let second = PlatformRig(kept: phone)
+        defer { second.sandbox.clean() }
+        second.session()
+        #expect(second.network.bodies("/api/embed/identity/signout").isEmpty, "the app has not said who is signed in yet")
+        second.graine.identify(nil)
+        let body = try #require(second.network.bodies("/api/embed/identity/signout").first)
+        #expect(body["identity"] == nil, "the customer who left is kept only one-way: the whole install is signed out")
+        #expect(body["installId"] as? String == "3f2504e0-4f89-11d3-9a0c-0305e82c3301")
+
+        let third = PlatformRig(kept: phone)
+        defer { third.sandbox.clean() }
+        third.session()
+        third.graine.identify(nil)
+        #expect(third.network.bodies("/api/embed/identity/signout").isEmpty, "answered: nothing is owed any more")
+    }
+
+    @Test func theSameCustomerAfterARestartIsNeverSignedOut() throws {
+        let phone = KeptInMemory()
+        let first = PlatformRig(kept: phone)
+        defer { first.sandbox.clean() }
+        first.session()
+        first.graine.identify(["user_id": "P-1"])
+        let second = PlatformRig(kept: phone)
+        defer { second.sandbox.clean() }
+        second.session()
+        second.graine.identify(["user_id": "P-1"])
+        #expect(second.network.bodies("/api/embed/identity/signout").isEmpty)
+    }
+
+    @Test func aSignOutThatNeverGotThroughGoesAtTheNextLaunch() throws {
+        let phone = KeptInMemory()
+        let first = PlatformRig(kept: phone)
+        defer { first.sandbox.clean() }
+        first.session()
+        first.graine.identify(["user_id": "P-1"])
+        first.network.replies["/api/embed/identity/signout"] = (503, nil)
+        first.graine.identify(nil)
+        first.scheduler.advance(10)
+        #expect(first.network.bodies("/api/embed/identity/signout").count == 3, "asked again twice while no answer came")
+
+        let second = PlatformRig(kept: phone)
+        defer { second.sandbox.clean() }
+        second.session()
+        let owed = try #require(second.network.bodies("/api/embed/identity/signout").first, "sent as the session arrives")
+        #expect(owed["identity"] == nil)
     }
 
     @Test func aSignOutBeforeTheSessionWaitsForIt() throws {

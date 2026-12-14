@@ -402,6 +402,7 @@ import Testing
         let socket = try #require(rig.network.socket)
         socket.open()
         socket.frame(["type": "widget", "widget": ["widget_id": "w9", "kind": "choices"]])
+        socket.frame(["type": "end_of_stream"]) // the agent's opening was the component
         socket.clearSent()
         graine.chat.answerWidget(id: "w9", dataJSON: #"{"choice":"yes","count":2}"#, summary: "Yes, please")
         #expect(socket.sentTypes == ["widget_result", "text"])

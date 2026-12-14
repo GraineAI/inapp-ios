@@ -19,6 +19,8 @@ enum ChatWire {
     static let reconnectDelays: [Double] = [1, 2, 4, 8, 15, 15]
     /// Messages typed while offline, kept to be sent; older ones beyond this are not sent.
     static let queueLimit = 20
+    /// The longest, from the open, that the customer's messages wait for the agent's opening before they go anyway.
+    static let openingWaitSeconds = 2.0
     /**
      * How long a chat no window shows stays connected (DESIGN.md "How long a
      * conversation lasts"): it closes, as `close()` closes it, this many
@@ -166,7 +168,7 @@ public enum GraineChatStatus: Equatable, Sendable {
     /// Not in the chat: never opened, left, or the app is in the background — or the agent ended the conversation (`ended`); a message starts another.
     case idle
     case connecting
-    /// Connected: a message goes now. (`online` before 0.14.5.)
+    /// Connected: a message goes now — in the chat's first moments, once the agent's opening is over. (`online` before 0.14.5.)
     case connected
     /// The connection dropped — or a try to open it failed — and is being made again; `attempt` of six.
     case reconnecting(attempt: Int)
@@ -233,7 +235,7 @@ public enum GraineChatChannel: String, Sendable {
 public struct GraineChatTurn: Identifiable, Equatable {
     /// Where a customer's message is (an agent's turn is always `sent`).
     public enum Delivery: String, Sendable {
-        /// Waiting for the connection: typed while the chat was not connected, sent when it is.
+        /// Waiting to go: typed while the chat was not connected, or before the agent's opening — its welcome — was over. Sent then.
         case sending
         /// On its way to the agent.
         case sent
@@ -352,6 +354,11 @@ enum ChatHistory {
  * this replaces merged every reply after the first into one bubble that never
  * settled. An agent turn that does not follow the customer's is proactive.
  *
+ * THE AGENT'S OPENING FIRST (DESIGN.md): what the customer says before a
+ * connection's opening is over waits (`ChatConnection` holds it). The opening
+ * that began meanwhile was said before Graine had those lines: it is drawn
+ * above them, whole, and nothing the customer says cuts it.
+ *
  * A NEW CONVERSATION UNDER EARLIER LINES (DESIGN.md, history.json → `fresh`):
  * a connection whose server could not continue the conversation sends no
  * history, and its agent greets again. Instead of a second welcome stacked
@@ -382,49 +389,97 @@ struct ChatTranscript: Equatable {
     private var stamping = false
     /// Those turns, by id: the lines waiting at the open, and every turn said before the frame.
     private var unstamped = Set<String>()
+    /// A connection is open: a line held on it is said in its session; one typed with none, in the next one's.
+    private var connected = false
+    /// The agent's opening while it is being written: from its start marker (`openingBegan`) to its end marker.
+    private var openingTurn: OpeningTurn?
 
-    /// Agent words. Returns the turn they belong to, and whether they began it.
+    private struct OpeningTurn: Equatable {
+        /// The first of the customer's lines that went out meanwhile, by its place on screen.
+        var above: String?
+    }
+
+    /// The agent's opening is being written: its words answer nothing the customer said.
+    var inOpening: Bool { openingTurn != nil }
+
+    /**
+     * Agent words. Returns the turn they belong to, and whether they began it.
+     *
+     * A turn that begins while the customer's last lines have not gone out yet (held for the agent's opening) was said
+     * before Graine had them: it is drawn ABOVE them, never as their answer — the opening's words too, when they come
+     * after the lines went.
+     */
     @discardableResult
     mutating func agentChunk(_ text: String, now: Date) -> (turn: GraineChatTurn, began: Bool) {
-        if let last = turns.last, last.role == .agent, last.live {
-            turns[turns.count - 1].text += text
-            return (turns[turns.count - 1], false)
+        if let i = liveAgentIndex() {
+            turns[i].text += text
+            return (turns[i], false)
         }
         agentBegan()
-        let proactive = turns.last?.role != .customer
+        let place = openingPlace() ?? waitingRun()
+        let proactive = place != nil || turns.last?.role != .customer
         let turn = GraineChatTurn(id: take(), role: .agent, text: text, live: true, delivery: .sent, at: now, proactive: proactive, session: session)
-        append(turn)
+        if let at = place { insert(turn, at: at) } else { append(turn) }
         return (turn, true)
     }
 
     /// The agent's turn is complete. Returns it, settled — nil when nothing was open.
     @discardableResult
     mutating func agentTurnEnded() -> GraineChatTurn? {
-        guard let last = turns.last, last.role == .agent, last.live else { return nil }
-        turns[turns.count - 1].live = false
-        return turns[turns.count - 1]
+        openingTurn = nil
+        guard let i = liveAgentIndex() else { return nil }
+        turns[i].live = false
+        return turns[i]
     }
 
-    /// The customer said something: whatever the agent was saying is over.
+    /// The agent's open turn: the last line, or the opening drawn above the lines still waiting to go out.
+    private func liveAgentIndex() -> Int? { turns.lastIndex(where: { $0.role == .agent && $0.live }) }
+
+    /// Where the run of the customer's lines still waiting to go out begins, at the end of the conversation.
+    private func waitingRun() -> Int? {
+        var i = turns.count
+        while i > 0, turns[i - 1].role == .customer, turns[i - 1].delivery == .sending { i -= 1 }
+        return i < turns.count ? i : nil
+    }
+
+    /// Where the opening's words go once lines went out under it. Nil: none did, or no opening is being written.
+    private func openingPlace() -> Int? { openingTurn?.above.flatMap { id in turns.firstIndex { $0.id == id } } }
+
+    /// The customer said something. A line that waits has reached nobody: what the agent is saying goes on above it.
     mutating func customerSaid(_ text: String, delivery: GraineChatTurn.Delivery, now: Date) -> GraineChatTurn {
-        closeLive()
-        // Said on the connection: its session. Waiting for one: the session of the connection that sends it.
+        // Said on the connection, held or not: its session. Waiting for one: the session of the connection that sends it.
         let turn = GraineChatTurn(
             id: take(), role: .customer, text: text, live: false, delivery: delivery, at: now, proactive: false,
-            session: delivery == .sent ? session : nil
+            session: connected || delivery == .sent ? session : nil
         )
         append(turn)
+        if delivery == .sent { wentOut(at: turns.count - 1) }
         return turn
     }
 
     mutating func setDelivery(_ id: String, _ delivery: GraineChatTurn.Delivery) {
         guard let i = turns.firstIndex(where: { $0.id == id }) else { return }
         turns[i].delivery = delivery
+        if delivery == .sent { wentOut(at: i) }
     }
 
-    /// The connection went: an open agent turn will not get its end marker now.
+    /// The customer's line at `i` went to the agent: whatever the agent was saying above it is over, they have moved on.
+    /// Not its opening: that began before Graine had the line, so it goes on, above it, to its own end marker.
+    private mutating func wentOut(at i: Int) {
+        if inOpening {
+            if i < openingPlace() ?? turns.count { openingTurn?.above = turns[i].id }
+        } else if let live = liveAgentIndex(), live < i {
+            turns[live].live = false
+        }
+    }
+
+    /// The connection went: an open agent turn will not get its end marker now, and a line that never went out on it is
+    /// said in the session of the one that sends it.
     mutating func closeLive() {
-        if let last = turns.last, last.live { turns[turns.count - 1].live = false }
+        connected = false
+        openingTurn = nil
+        if let i = turns.lastIndex(where: { $0.live }) { turns[i].live = false }
+        for i in turns.indices where turns[i].role == .customer && turns[i].delivery != .sent { turns[i].session = nil }
     }
 
     /// Empty: the turns, and the markers between them. The session is the connection's: it stays.
@@ -464,11 +519,12 @@ struct ChatTranscript: Equatable {
     /**
      * The connection opened, before what was waiting goes out: what is settled
      * now is what the next history replaces. A message still waiting goes out
-     * right after this, and stays.
+     * after the agent's opening, and stays.
      */
     mutating func opened() {
         settledAtOpen = Set(turns.filter { $0.delivery == .sent && !$0.live }.map(\.id))
         opening = true
+        connected = true
         // A new connection: its session is its own, unknown until its frame comes. What waited goes on it.
         session = nil
         stamping = true
@@ -489,6 +545,10 @@ struct ChatTranscript: Equatable {
         }
         unstamped = []
     }
+
+    /// The agent's opening begins: a start marker, before the connection's opening was over. Words with no marker promise
+    /// no end either: a line that goes out ends them, as ever.
+    mutating func openingBegan() { openingTurn = OpeningTurn() }
 
     /**
      * The agent began — a turn's start marker, words that begin a turn, or a
@@ -558,6 +618,18 @@ struct ChatTranscript: Equatable {
     private mutating func take() -> String {
         defer { nextId += 1 }
         return "t\(nextId)"
+    }
+
+    /// As `append`, at `index`: a marker drawn before the turn there is now drawn before this one.
+    private mutating func insert(_ turn: GraineChatTurn, at index: Int) {
+        let movedMark = index < turns.count && marks.remove(turns[index].id) != nil
+        turns.insert(turn, at: index)
+        if movedMark || markNext {
+            marks.insert(turn.id)
+            markNext = false
+        }
+        if stamping && turn.session == nil && !turn.restored { unstamped.insert(turn.id) }
+        trim()
     }
 
     private mutating func append(_ turn: GraineChatTurn) {

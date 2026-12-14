@@ -425,6 +425,20 @@ public final class GraineInApp: ObservableObject {
     /// Who the customer is for memory, and their memory choice (contract §1.2).
     let identity: IdentityState
     private let installIds: InstallIdStore
+    /**
+     * What this agent keeps across launches about who it signed in (`settleSignIn`), by account name: the Keychain,
+     * beside the install id — so a reinstall, which keeps the install, still signs out a customer who left. Memory in
+     * tests.
+     */
+    private let kept: (String) -> InstallIdStore
+    /// identify() reached this agent this launch: an agent built alone (tests) has no registry to ask.
+    private var identifiedHere = false
+    /// A sign-out of this install is on its way: this agent's device registration waits for it. Main thread.
+    private var signingOut = false
+    /// The last registration's arguments: made again once a sign-out it waited for is answered. Main thread.
+    private var lastRegistration: (token: String, appId: String, apnsEnvironment: String)?
+    /// A registration came while a sign-out was on its way: it is made once that is answered. Main thread.
+    private var registrationWaiting = false
     private let installLock = NSLock()
     private var installValue: String?
     private var ownDebugTokenValue: String?
@@ -506,8 +520,18 @@ public final class GraineInApp: ObservableObject {
         registry: GraineAgentRegistry? = nil,
         appStores: AppVerificationStores? = nil,
         appEnvironment: AppVerification.Environment = AppVerificationStores.environment,
-        clientTokens: ClientTokens? = nil
+        clientTokens: ClientTokens? = nil,
+        kept: ((String) -> InstallIdStore)? = nil
     ) {
+        if let kept = kept {
+            self.kept = kept
+        } else if installIds is KeychainInstallIdStore {
+            self.kept = { KeychainInstallIdStore(account: $0) }
+        } else {
+            // An agent built on a memory install id (tests) keeps nothing on the device either.
+            let memory = KeptInMemory()
+            self.kept = { memory.store($0) }
+        }
         self.name = name
         self.registry = registry
         self.defaults = defaults
@@ -876,6 +900,7 @@ public final class GraineInApp: ObservableObject {
     }
 
     private func applyIdentify(_ traits: [String: Any?]?, memory: Bool?, token: IdentityState.TokenChange = .keep) {
+        identifiedHere = true
         let before = identity.snapshot().value
         variables.setIdentity(traits)
         identity.identify(traits, memory: memory, token: token)
@@ -885,6 +910,8 @@ public final class GraineInApp: ObservableObject {
         // Another person: the user's verdict was the last one's.
         if identity.snapshot().value != before || traits == nil { security.identityChanged() }
         identityChanged(previous: before)
+        // Who is signed in now, kept for the next launch — and a customer signed in before a restart who is not the one now.
+        onMain { self.settleSignIn() }
         // A token given with the same customer sends a registration that lacked it again; another customer drops it.
         onMain { self.registerAgainWithToken() }
     }
@@ -1102,6 +1129,7 @@ public final class GraineInApp: ObservableObject {
             // Server tokens are one user's (CLIENT-TOKENS.md): another user, or nobody — the token held was the last
             // one's. Let go, and a fresh one asked for, before anything connects for who it is now.
             if previous != current { self.clientTokens.userChanged() }
+            if previous != nil, !self.identity.sameCustomer(previous, current) { self.missedCallGoes() }
             // Who a chat belongs to (DESIGN.md): connected for someone else, it is made again for this identity;
             // not connected, another customer's lines leave the screen.
             if self.chatMade { self.chat.identityChanged(from: previous, to: current) }
@@ -1113,17 +1141,189 @@ public final class GraineInApp: ObservableObject {
         }
     }
 
-    /// The customers this device stopped being: released on the server, so their memory and calls stop reaching it.
+    /**
+     * The customers this device stopped being: released on the server by name, so their memory and calls stop
+     * reaching it — only theirs, never the next customer's. Owed until Graine answers (`signOutAnswered`); one that
+     * never got through goes later in this launch (`signOutStillOwed`) or at the next, for the whole install
+     * (`sendOwedSignOut`). Main thread.
+     */
     private func sendSignOuts() {
         guard session != nil else { return }
-        for value in identity.takeSignOuts() {
-            requests.post("/api/embed/identity/signout", [
-                ("installId", .string(installId)),
-                ("identity", .object([("value", .string(value))])),
-            ]) { result in
-                if case .failure(let error) = result { GraineLog.warning("Sign-out was not recorded: \(error.message)") }
+        let values = identity.takeSignOuts()
+        guard !values.isEmpty else { return }
+        setSignOutOwed(true)
+        signingOut = true
+        forgetRegistration()
+        // These are this launch's departures, signed out by name: the record now says who is signed in, so
+        // settleSignIn owes nothing more for them, whenever this answer comes.
+        if let field = identity.namedField() {
+            kept("signed-in." + keptPrefix).write(identity.snapshot().value.map { IdentityRules.signedInKey(field: field, value: $0) } ?? "")
+        }
+        var left = values.count
+        var allAnswered = true
+        for value in values {
+            postSignOut([("installId", .string(installId)), ("identity", .object([("value", .string(value))]))]) { [weak self] answered in
+                guard let self = self else { return }
+                allAnswered = allAnswered && answered
+                left -= 1
+                if left == 0 { self.signOutAnswered(answered: allAnswered, wholeInstall: false) }
             }
         }
+    }
+
+    // MARK: - Who is signed in, across launches
+
+    /// What this agent keeps on the device is filed under its server and key.
+    private var keptPrefix: String { IdentityRules.agentKey(baseUrl: config.baseUrl, publishableKey: config.publishableKey) }
+
+    /// The sign-out this launch still owes, beside the Keychain's: one that keeps nothing (an app without access to it, a
+    /// phone not unlocked since it started) must not make the SDK forget it while the app runs.
+    private var owedHere = false
+
+    private func signOutOwed() -> Bool { owedHere || kept("sign-out-owed." + keptPrefix).read() == "1" }
+
+    private func setSignOutOwed(_ owed: Bool) {
+        owedHere = owed
+        kept("sign-out-owed." + keptPrefix).write(owed ? "1" : "")
+    }
+
+    /**
+     * The app said nobody is signed in before this agent's session had come — in this launch, or the last one that said
+     * anything: with no session there is no sign-out to send yet, and the app may be closed before there is.
+     */
+    private func saidNobody() -> Bool { kept("said-nobody." + keptPrefix).read() == "1" }
+
+    private func setSaidNobody(_ said: Bool) {
+        guard said != saidNobody() else { return }
+        kept("said-nobody." + keptPrefix).write(said ? "1" : "")
+    }
+
+    /**
+     * WHO IS SIGNED IN, KEPT ACROSS LAUNCHES. Once this launch's identify() has said who is signed in — someone, or
+     * nobody — and the session has named the trait, a customer this agent signed in on the install before, in an
+     * earlier launch too, who is not the one identified now, is owed a sign-out; whoever is identified now is kept.
+     * Without it, a customer who left while the app was closed (it restarted between their sign-out and the next
+     * sign-in), or whose sign-out never got through, stayed linked to the phone and kept being rung for their calls (a
+     * client's app, 10 Dec 2026). A launch where the app has not identified anyone yet signs nobody out — unless the
+     * launch before said nobody is signed in, and was closed before the session came (`saidNobody`). Main thread.
+     */
+    private func settleSignIn() {
+        let said = registry?.identifyCalled ?? identifiedHere
+        guard let field = identity.namedField() else {
+            // The trait is the session's: who the traits name is settled when it arrives. Nobody needs no trait, and the
+            // app may be closed before the session comes: kept for the launch that gets one.
+            if said { setSaidNobody(!identity.hasTraits) }
+            return
+        }
+        guard said || saidNobody() else { return }
+        setSaidNobody(false)
+        let now = identity.snapshot().value.map { IdentityRules.signedInKey(field: field, value: $0) }
+        let store = kept("signed-in." + keptPrefix)
+        let before = store.read().flatMap { $0.isEmpty ? nil : $0 }
+        if let before = before, before != now {
+            if !signingOut { setSignOutOwed(true) }
+            missedCallGoes()
+        }
+        store.write(now ?? "")
+        sendOwedSignOut()
+    }
+
+    /// The customer who left takes the call they missed with them. Main thread.
+    private func missedCallGoes() {
+        #if os(iOS)
+        GraineCalls.existing?.customerLeft(self)
+        #endif
+    }
+
+    /**
+     * The sign-out owed for this install, if any — for whoever was signed in on it: after a restart the customer who
+     * left is known only one-way — unless one is on its way already. Owed until Graine answers. Main thread.
+     */
+    private func sendOwedSignOut() {
+        guard session != nil, !signingOut, signOutOwed() else { return }
+        signingOut = true
+        // It takes every customer's links off this phone, whichever agent made them.
+        for agent in peers { agent.forgetRegistration() }
+        postSignOut([("installId", .string(installId))]) { [weak self] answered in
+            self?.signOutAnswered(answered: answered, wholeInstall: true)
+        }
+    }
+
+    /// One sign-out, asked again after 2 and 6 seconds while no answer comes. `answered`: taken, or refused for good. Main thread.
+    private func postSignOut(_ fields: [(String, WireJSON)], waits: [Double] = [2, 6], done: @escaping (Bool) -> Void) {
+        requests.post("/api/embed/identity/signout", fields) { [weak self] result in
+            self?.onMain {
+                guard let self = self else { return }
+                switch result {
+                case .success:
+                    done(true)
+                case .failure(let error):
+                    let noAnswer = error.status == 0 || error.status == 429 || error.status >= 500
+                    if noAnswer, let wait = waits.first {
+                        _ = self.chatScheduler.after(max(wait, Double(error.retryAfterSeconds ?? 0))) {
+                            self.postSignOut(fields, waits: Array(waits.dropFirst()), done: done)
+                        }
+                        return
+                    }
+                    if noAnswer { GraineLog.warning("Sign-out was not recorded. It is sent again while the app runs, and at its next launch. \(error.message)") }
+                    done(!noAnswer)
+                }
+            }
+        }
+    }
+
+    /**
+     * A sign-out still owed, or one said before the settings ever came, while the app runs: sent now — the app came to
+     * the front, or the wait after a try nobody answered is over (`owedAgainAfter`). Without it a customer who signed
+     * out with no network was rung for their calls until the app's next launch. Main thread.
+     */
+    private func signOutStillOwed() {
+        guard !signingOut, signOutOwed() || saidNobody() else { return }
+        // With no settings yet they are asked for, and who left is settled as they come.
+        if session == nil { loadSession { _ in } } else { sendOwedSignOut() }
+    }
+
+    /// The waits before an owed sign-out is sent again while the app runs, each after a try nobody answered.
+    private static let owedAgainAfter: [Double] = [30, 120, 600, 1800]
+    /// How many tries in a row nobody answered, while the app runs. Main thread.
+    private var owedTries = 0
+
+    /**
+     * Graine answered a sign-out, or never did. Answered — taken, or refused for good — it is no longer owed; with no
+     * answer it goes again while the app runs (`signOutStillOwed`), and at its next launch. The registration that waited
+     * for it is made now; after one for the whole install every agent's is — one that registered while it was on its
+     * way, too — as whoever is signed in now may have lost their links with it (`forgetRegistration`). Main thread.
+     */
+    private func signOutAnswered(answered: Bool, wholeInstall: Bool) {
+        signingOut = false
+        if answered {
+            setSignOutOwed(false)
+            owedTries = 0
+        } else if owedTries < GraineInApp.owedAgainAfter.count {
+            let wait = GraineInApp.owedAgainAfter[owedTries]
+            owedTries += 1
+            _ = chatScheduler.after(wait) { [weak self] in self?.signOutStillOwed() }
+        }
+        let waited = registrationWaiting
+        registrationWaiting = false
+        for agent in wholeInstall ? peers : [self] where wholeInstall || waited {
+            if wholeInstall { agent.forgetRegistration() }
+            guard let last = agent.lastRegistration else { continue }
+            agent.registerDevice(token: last.token, appId: last.appId, apnsEnvironment: last.apnsEnvironment)
+        }
+    }
+
+    /**
+     * A sign-out is on its way, and takes this agent's links off the phone: the registration that made them is remembered
+     * no more — nor is one still to be answered (`registrations`) — so the next one is made whoever signs in. Without it
+     * the same customer, signed out and back in within a day, was never linked again: their calls did not ring on this
+     * phone until the next day's registration.
+     */
+    private func forgetRegistration() {
+        registrationLock.lock()
+        registrations += 1
+        registrationLock.unlock()
+        DeviceRegistration.forget(defaults, agent: name)
     }
 
     /**
@@ -1796,6 +1996,10 @@ public final class GraineInApp: ObservableObject {
                 for watch in Array(identityWatchers.values) { watch() }
             }
             sendSignOuts()
+            // Now the trait is known: who left since this agent last signed someone in, and a sign-out still owed from an
+            // earlier launch, go first.
+            settleSignIn()
+            sendOwedSignOut()
             // What the agent checks of this app and its users: the app proves itself now, in the background, when it must.
             security.sessionArrived(session.security)
             // The design first, so `theme` is already right when onSessionReady is heard.
@@ -2338,6 +2542,13 @@ public final class GraineInApp: ObservableObject {
      * first, in the background (`AppVerification.awaitMissingToken`).
      */
     func registerDevice(token: String, appId: String, apnsEnvironment: String, now: Date = Date(), force: Bool = false) {
+        lastRegistration = (token, appId, apnsEnvironment)
+        // A sign-out on its way goes first: landing after this registration, a whole-install one would unlink the customer
+        // it registers. It is made once that is answered (signOutAnswered).
+        guard !signingOut else {
+            registrationWaiting = true
+            return
+        }
         guard let calls = sessionOrCached?.calls, calls.ringsThisPlatform else { return }
         let f = identityFields(callId: nil)
         let appVersion = config.appVersion ?? (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
@@ -2347,6 +2558,7 @@ public final class GraineInApp: ObservableObject {
         ])
         let agentName = name
         let store = defaults
+        let made = registrationsNow
         guard force || DeviceRegistration.due(last: DeviceRegistration.load(store, agent: agentName), fingerprint: fingerprint, now: now) else { return }
         var fields: [(String, WireJSON)] = [
             ("installId", .string(f.installId ?? installId)),
@@ -2364,11 +2576,13 @@ public final class GraineInApp: ObservableObject {
         // unlinks their rings from this phone: one the app has not given yet is asked for first (10 s at most, unseen).
         security.awaitMissingToken { [weak self] in
             guard let self = self else { return }
-            // Someone else meanwhile, or nobody: their own registration follows the change; this one is not sent.
-            guard self.identity.snapshot().value == f.value else { return }
+            // Someone else meanwhile, or nobody, or a sign-out sent since: their own registration follows it; this one is not sent.
+            guard self.identity.snapshot().value == f.value, self.registrationsNow == made else { return }
             // Sent without a token for this customer: sent again, once, when one arrives for them (registerAgainWithToken).
             self.noteRegistration(customer: f.value, pushToken: token, appId: appId, apnsEnvironment: apnsEnvironment)
-            self.requests.post("/api/embed/devices", fields) { result in
+            self.requests.post("/api/embed/devices", fields) { [weak self] result in
+                // Signed out since: the link it made has gone, and whoever is signed in now registers for themselves.
+                if let self = self, self.registrationsNow != made { return }
                 switch result {
                 case .success(let body):
                     DeviceRegistration(fingerprint: fingerprint, at: now).save(store, agent: agentName)
@@ -2393,7 +2607,15 @@ public final class GraineInApp: ObservableObject {
 
     /// This agent's last registration, when it went without the customer's identity token. Under `registrationLock`.
     private var tokenlessRegistration: TokenlessRegistration?
+    /// Moves on with every sign-out of this install: what a registration sent before one is answered after it is not kept. Under `registrationLock`.
+    private var registrations = 0
     private let registrationLock = NSLock()
+
+    private var registrationsNow: Int {
+        registrationLock.lock()
+        defer { registrationLock.unlock() }
+        return registrations
+    }
 
     /// What the registration about to go says of the customer: named without their token, it is kept to be sent again; anything else clears it.
     private func noteRegistration(customer value: String?, pushToken: String, appId: String, apnsEnvironment: String) {
@@ -2646,13 +2868,23 @@ public final class GraineInApp: ObservableObject {
         }
     }
 
-    /// `scheduledCalls()`, for code that answers on a callback (the chat's card). After the session, so the identity is known.
-    func listScheduledCalls(_ done: @escaping (Result<[GraineScheduledCall], GraineServiceError>) -> Void) {
+    /**
+     * `scheduledCalls()`, for code that answers on a callback (the chat's card). After the session, so the identity is
+     * known. Always the calls of whoever is signed in when it answers: when the customer changed while the list was on
+     * its way it is asked for again, at most `again` times — the calls of the one who left are never the next one's to see.
+     */
+    func listScheduledCalls(again: Int = 3, _ done: @escaping (Result<[GraineScheduledCall], GraineServiceError>) -> Void) {
         loadSession { [weak self] session in
             guard let self = self else { return }
             // A session that could not be loaded is its own refusal — never this install's calls alone, in place of the customer's.
             guard session != nil else { return done(.failure(self.sessionRefusal())) }
-            self.requests.post("/api/embed/calls/list", self.ownCallsFields()) { result in
+            let customer = self.identity.snapshot().value
+            self.requests.post("/api/embed/calls/list", self.ownCallsFields(customer)) { [weak self] result in
+                guard let self = self else { return done(result.map { Scheduling.listed($0) }) }
+                guard self.identity.sameCustomer(customer, self.identity.snapshot().value) else {
+                    if again > 0 { return self.listScheduledCalls(again: again - 1, done) }
+                    return done(.failure(GraineServiceError(code: .identityRequired, message: GraineInApp.someoneElseIdentified)))
+                }
                 done(result.map { Scheduling.listed($0) })
             }
         }
@@ -2664,16 +2896,16 @@ public final class GraineInApp: ObservableObject {
             guard let self = self else { return }
             // As listScheduledCalls: the session's own refusal, never a cancel asked as this install alone.
             guard session != nil else { return done(.failure(self.sessionRefusal())) }
-            self.requests.post("/api/embed/calls/cancel", self.ownCallsFields() + [("callId", .string(id))]) { result in
+            self.requests.post("/api/embed/calls/cancel", self.ownCallsFields(self.identity.snapshot().value) + [("callId", .string(id))]) { result in
                 done(result.map { body in JSON.nonEmpty(body["status"]).map { GraineCallStatus(wire: $0) } ?? .cancelled })
             }
         }
     }
 
     /// Whose calls: the install, and the customer when one is identified.
-    private func ownCallsFields() -> [(String, WireJSON)] {
+    private func ownCallsFields(_ customer: String?) -> [(String, WireJSON)] {
         var fields: [(String, WireJSON)] = [("installId", .string(installId))]
-        if let value = identity.snapshot().value { fields.append(("identity", .object([("value", .string(value))]))) }
+        if let value = customer { fields.append(("identity", .object([("value", .string(value))]))) }
         return fields
     }
 
@@ -2769,6 +3001,11 @@ public final class GraineInApp: ObservableObject {
         foreground = value
         // Server tokens are never asked for in the background; back in front, one close to its expiry is refreshed.
         clientTokens.setForeground(value)
+        if value {
+            // A sign-out that never got through goes now, not only at the next launch; this agent's registration waits for it.
+            owedTries = 0
+            signOutStillOwed()
+        }
         for watch in Array(foregroundWatchers.values) { watch(value) }
         if value {
             // Back after a while: the grant for the next tap may be half spent (warmCalls asks only then).

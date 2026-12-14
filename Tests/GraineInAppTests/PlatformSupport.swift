@@ -110,7 +110,8 @@ struct PlatformRig {
     let installs = MemoryInstallIdStore("3f2504e0-4f89-11d3-9a0c-0305e82c3301")
     let graine: GraineInApp
 
-    init(variables: [String: Any] = [:], chatCloseDelaySeconds: Int = 15) {
+    /// `kept`: what the agent keeps across launches — one store shared by several rigs is one phone across launches.
+    init(variables: [String: Any] = [:], chatCloseDelaySeconds: Int = 15, kept: KeptInMemory? = nil) {
         graine = GraineInApp(
             config: GraineConfig(
                 baseUrl: "https://www.graine.ai", publishableKey: "pk_test_rig", variables: variables,
@@ -120,7 +121,8 @@ struct PlatformRig {
             defaults: sandbox.defaults,
             sessionCache: SessionCache(directory: sandbox.folder),
             network: network,
-            chatScheduler: scheduler
+            chatScheduler: scheduler,
+            kept: kept.map { store in { store.store($0) } }
         )
     }
 

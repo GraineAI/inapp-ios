@@ -431,6 +431,12 @@ enum ChatWindowRules {
         }
     }
 
+    /// Under a message still waiting to go, the words that say why — only while there is no connection. On a connected
+    /// chat it waits a moment for the agent's opening (DESIGN.md "The agent's opening first"), and its look says enough.
+    static func waitingLine(status: GraineChatStatus) -> String? {
+        status == .connected ? nil : "Waiting for connection…"
+    }
+
     /// What a screen reader says for a bubble: "{name}: {plain words}" or "You: {plain words}", then its time and its status.
     static func spoken(_ turn: GraineChatTurn, plain: String, name: String, time: String?) -> String {
         var parts = [(turn.role == .customer ? "You" : name) + ": " + plain]

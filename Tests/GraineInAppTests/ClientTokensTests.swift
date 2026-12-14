@@ -716,6 +716,7 @@ final class TokenAgentRig {
         let socket = try #require(rig.network.socket)
         socket.open()
         #expect(rig.graine.chat.status == .connected)
+        rig.scheduler.advance(ChatWire.openingWaitSeconds) // no welcome came: it goes
         #expect(socket.sent.filter { $0.contains("Hello") }.count == 1)
         #expect(rig.graine.chat.turns.last?.delivery == .sent)
     }
