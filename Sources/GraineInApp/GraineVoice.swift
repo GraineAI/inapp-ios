@@ -424,7 +424,9 @@ public final class GraineVoice: NSObject, ObservableObject {
      * Place the call. Asks for the microphone first if the app does not hold
      * it — the permission is settled BEFORE the page opens its session,
      * because the page greets on connect. Before the page is ready the start is
-     * held and fired on ready, which is what the customer meant.
+     * held and fired on ready, which is what the customer meant. When loading had
+     * given up (`connectivity` is `.failed`: the app was opened with no network),
+     * it is started over first.
      */
     public func start() {
         guard Thread.isMainThread else {
@@ -450,7 +452,9 @@ public final class GraineVoice: NSObject, ObservableObject {
         setAttempt(attempt.after(.started))
         freshAttempt()
         setCall(connected: connected, connecting: true)
-        if !GraineVoice.micGranted() {
+        // Nothing is loading any more: held for a page that never comes, this call would wait for ever.
+        if connectivity == .failed { retry() }
+        if !micAllowed() {
             pendingStart = true
             GraineVoice.requestMic { [weak self] granted in
                 guard let self = self, self.pendingStart else { return }   // ended while the prompt was up
@@ -1316,6 +1320,9 @@ public final class GraineVoice: NSObject, ObservableObject {
         }
         refreshSpeaker()
     }
+
+    /// Whether a start may go now. Internal so tests can answer it: the system's own question needs an app.
+    var micAllowed: () -> Bool = { GraineVoice.micGranted() }
 
     static func micGranted() -> Bool {
         if #available(iOS 17.0, *) {

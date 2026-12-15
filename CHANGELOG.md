@@ -1,3 +1,11 @@
+## 0.15.10
+
+- **A Talk button of your own works after your app was opened with no network.** The agent cannot load then, and
+  `voice.start()` waited for a page that never came, also once the network was back. It now loads the agent again
+  (`voice.connectivity` was `.failed`), and the call starts as soon as it is ready. The SDK's own voice bar already did
+  this when its "Couldn't load · tap to retry" was tapped.
+- Nothing to change in your app. Update `GraineInAppRTC` beside `GraineInApp`, both to 0.15.10.
+
 ## 0.15.9
 
 - **A call tapped the moment your app opens is the signed-in user's.** The agent's settings load as the app opens, and
