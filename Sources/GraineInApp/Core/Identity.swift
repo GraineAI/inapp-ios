@@ -390,12 +390,30 @@ final class IdentityState {
     struct Snapshot: Equatable {
         var value: String?
         var memory: Bool
+        /// The trait `value` was read by, while the settings kept from an earlier launch say it (`standIn`); nil once this launch's do.
+        var keptField: String? = nil
     }
 
     private let lock = NSLock()
     private let choices: MemoryChoices?
     private var traits: [String: Any?]?
     private var field: String?
+    /**
+     * The trait the settings KEPT from an earlier launch name, for a
+     * conversation that starts before this launch's are here (`standIn`). It
+     * reads who the customer is and their memory choice, nothing else: who
+     * signed out, a choice filed for later launches and a booking wait for
+     * this launch's settings (`field`), which end it.
+     */
+    private var keptField: String?
+    /**
+     * The trait the kept settings name, for the next call's grant alone: it is
+     * asked for as the app says who the customer is, ahead of this launch's
+     * settings (`snapshot(ahead:)`). Nothing else reads it — to everything but
+     * that request the customer is unknown until a conversation starts
+     * (`standIn`) or the settings are here (`setField`).
+     */
+    private var aheadField: String?
     /// The app's latest explicit choice, before the field is known to file it under.
     private var unfiledMemory: Bool?
     /// The traits `unfiledMemory` was chosen for: whom they name can be read only once the session names the field.
@@ -424,6 +442,16 @@ final class IdentityState {
     func setField(_ next: String) {
         lock.lock()
         defer { lock.unlock() }
+        if let kept = keptField {
+            keptField = nil
+            // The kept settings named another trait than this launch's: what was read by it is nobody's identifier
+            // here. Nobody signed out, and the token stays — it came with these traits, whichever of them names them.
+            if field == nil, kept != next {
+                resolved = nil
+                signedOut = []
+                userPass = nil
+            }
+        }
         let before = resolved
         field = next
         resolveLocked()
@@ -445,11 +473,28 @@ final class IdentityState {
         return field
     }
 
+    /**
+     * A conversation starts before this launch's settings are here, on the ones
+     * kept from an earlier launch: a call tapped as the app opened, a ring
+     * answered as a push woke it, a chat whose settings could not be loaded.
+     * The trait those name says who the customer is until this launch's
+     * settings do (`setField`) — the conversation is theirs, with their memory
+     * choice and their token, rather than nobody's. Nothing once this launch's
+     * settings are here.
+     */
+    func standIn(field kept: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard field == nil, keptField != kept else { return }
+        keptField = kept
+        resolveLocked()
+    }
+
     /// Whether `a` and `b` name one customer as Graine keys them, under the trait the session named (`IdentityRules.sameCustomer`).
     func sameCustomer(_ a: String?, _ b: String?) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return IdentityRules.sameCustomer(field: field, a, b)
+        return IdentityRules.sameCustomer(field: field ?? keptField, a, b)
     }
 
     /// The traits identify() was last given, as given: what a request keeps of who asked for it.
@@ -583,7 +628,7 @@ final class IdentityState {
     func proof(for value: String, now: Date = Date()) -> IdentityProof {
         lock.lock()
         defer { lock.unlock() }
-        guard let current = resolved, current == value else { return .none }
+        guard let current = resolved ?? aheadLocked(), current == value else { return .none }
         var out = IdentityProof(token: token, pass: nil)
         if let kept = userPass, kept.value == value, kept.expiresAt > now { out.pass = kept.pass }
         return out
@@ -641,7 +686,32 @@ final class IdentityState {
     func snapshot() -> Snapshot {
         lock.lock()
         defer { lock.unlock() }
-        return Snapshot(value: resolved, memory: memoryLocked())
+        return snapshotLocked()
+    }
+
+    /**
+     * Who the customer is by the trait `kept` names — the settings an earlier
+     * launch kept — for what is asked for ahead of this launch's: the next
+     * call's grant. This reading alone; the same as `snapshot()` once a
+     * conversation stands on those settings, or this launch's are here.
+     */
+    func snapshot(ahead kept: String) -> Snapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        guard field == nil, keptField == nil else { return snapshotLocked() }
+        aheadField = kept
+        let value = aheadLocked()
+        return Snapshot(value: value, memory: memoryLocked(by: kept, value), keptField: value == nil ? nil : kept)
+    }
+
+    private func snapshotLocked() -> Snapshot {
+        Snapshot(value: resolved, memory: memoryLocked(by: field ?? keptField, resolved), keptField: field == nil && resolved != nil ? keptField : nil)
+    }
+
+    /// The customer read ahead (`aheadField`), while nothing else names them.
+    private func aheadLocked() -> String? {
+        guard field == nil, keptField == nil, let f = aheadField else { return nil }
+        return IdentityRules.value(in: traits, field: f)
     }
 
     /// The trait the session named; nil before it arrived.
@@ -670,14 +740,19 @@ final class IdentityState {
         }
     }
 
-    private func memoryLocked() -> Bool {
+    /// The memory choice of the customer `value` is by the trait `by`.
+    private func memoryLocked(by: String?, _ value: String?) -> Bool {
         if let explicit = memoryOverride { return explicit }
-        if let f = field, let value = resolved, let kept = choices?.choice(field: f, value: value) { return kept }
-        return true
+        guard let f = by, let value = value else { return true }
+        // Read by the kept settings: the choice made in this launch is filed only once its own settings are here, and is
+        // already theirs.
+        if field == nil, let said = unfiledMemory,
+           IdentityRules.sameCustomer(field: f, IdentityRules.value(in: unfiledFor, field: f), value) { return said }
+        return choices?.choice(field: f, value: value) ?? true
     }
 
     private func resolveLocked() {
-        guard let f = field else { return }
+        guard let f = field ?? keptField else { return }
         let next = IdentityRules.value(in: traits, field: f)
         // Someone else as Graine keys customers: the same customer written another way is never signed out.
         let same = { (a: String?, b: String?) in IdentityRules.sameCustomer(field: f, a, b) }
@@ -703,6 +778,8 @@ enum IdentityWire {
         var memory: Bool
         var timezone: String
         var callId: String?
+        /// The trait `value` was read by, when the settings kept from an earlier launch named it (`IdentityState.standIn`); else nil.
+        var keptField: String? = nil
     }
 
     /// The device's IANA zone: `Asia/Kolkata`.
@@ -710,10 +787,20 @@ enum IdentityWire {
         TimeZone.current.identifier
     }
 
+    /**
+     * Who the customer is: `{value}`, and `field` — the trait it was read by —
+     * when an earlier launch's settings named it. The agent may have been
+     * given another since: Graine then keys nobody on it, rather than someone
+     * else who has that value there.
+     */
+    static func who(_ value: String, keptField: String?) -> WireJSON {
+        .object([("value", .string(value))] + (keptField.map { [("field", .string($0))] } ?? []))
+    }
+
     /// `identity: {value}` (only with one), `installId`, `memory`, `timezone`, `callId` (only with one).
     static func pairs(_ f: Fields) -> [(String, WireJSON)] {
         var out: [(String, WireJSON)] = []
-        if let value = f.value { out.append(("identity", .object([("value", .string(value))]))) }
+        if let value = f.value { out.append(("identity", who(value, keptField: f.keptField))) }
         if let install = f.installId { out.append(("installId", .string(install))) }
         out.append(("memory", .bool(f.memory)))
         if !f.timezone.isEmpty { out.append(("timezone", .string(f.timezone))) }

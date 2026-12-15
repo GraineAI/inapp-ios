@@ -28,7 +28,7 @@ import Foundation
  * module.
  */
 final class CallConversation {
-    private let setup: CallEngine.Setup
+    private var setup: CallEngine.Setup
     private let audio: CallAudioIO
     private let network: CallNetwork
     private let scheduler: CallScheduler
@@ -280,6 +280,9 @@ final class CallConversation {
 
     private func chose(_ session: GraineSessionConfig?) {
         guard phase == .choosing else { return }
+        // Who the customer is and what the agent is told, on the settings this call starts on: on either road, and on the
+        // socket after WebRTC, the same.
+        setup = setup.settled(on: session)
         let module = rtcModule().flatMap { $0.isSupported ? $0 : nil }
         let choice = CallTransportChoice.decide(requested: requested, dashboard: session?.calls?.audioTransport, rtcAvailable: module != nil)
         if requested == .webrtc, module == nil {

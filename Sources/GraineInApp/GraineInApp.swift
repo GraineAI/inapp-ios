@@ -433,6 +433,8 @@ public final class GraineInApp: ObservableObject {
     private let kept: (String) -> InstallIdStore
     /// identify() reached this agent this launch: an agent built alone (tests) has no registry to ask.
     private var identifiedHere = false
+    /// The settings an earlier launch kept, once anything was asked for or started on them in this one — until this launch's are here (`finishSession`). Main thread.
+    private var usedKept: GraineSessionConfig?
     /// A sign-out of this install is on its way: this agent's device registration waits for it. Main thread.
     private var signingOut = false
     /// The last registration's arguments: made again once a sign-out it waited for is answered. Main thread.
@@ -959,8 +961,9 @@ public final class GraineInApp: ObservableObject {
 
     /// A ring arrived for this agent (APP-IDENTITY.md §6): the proof renewed and the token refreshed, before the person answers.
     func ringArrived() {
-        // A push that woke a closed app: the checks the last session kept stand in until this launch's arrives.
-        if session == nil, let kept = sessionCache.load() { security.sessionCached(kept.security) }
+        // A push that woke a closed app: the last session kept stands in until this launch's arrives — what the agent
+        // checks, and who the customer is, so the call prepared while it rings is theirs.
+        _ = sessionStandingIn()
         security.ringArrived()
         if identity.snapshot().value != nil, tokenRefresh.hasRefresher { refreshIdentityToken { _ in } }
     }
@@ -1099,15 +1102,16 @@ public final class GraineInApp: ObservableObject {
         return GraineMemory.list(body)
     }
 
-    /// The identity fields a request carries now (contract §1.3).
-    func identityFields(callId: String?) -> IdentityWire.Fields {
-        let now = identity.snapshot()
+    /// The identity fields a request carries now (contract §1.3). `ahead`: the trait an earlier launch's settings name, for the next call's grant asked for before this launch's are here.
+    func identityFields(callId: String?, ahead: String? = nil) -> IdentityWire.Fields {
+        let now = ahead.map { identity.snapshot(ahead: $0) } ?? identity.snapshot()
         return IdentityWire.Fields(
             value: now.value,
             installId: installId,
             memory: now.memory,
             timezone: deviceTimezone(),
-            callId: callId
+            callId: callId,
+            keptField: now.keptField
         )
     }
 
@@ -1982,6 +1986,7 @@ public final class GraineInApp: ObservableObject {
             // customer who is identified). Android orders it the same way.
             let before = identity.snapshot()
             identity.setField(session.identitySettings.field)
+            letGoOfWhatTheKeptSettingsAsked(session)
             variables.setIdentityField(session.identitySettings.field)
             stateLock.lock()
             sessionValue = session
@@ -2033,11 +2038,34 @@ public final class GraineInApp: ObservableObject {
         for waiter in waiting { waiter(loaded) }
     }
 
-    /// The session, or — when it cannot be loaded (a push woke the app before the network came up) — the last one kept. Main thread.
+    /// The session, or — when it cannot be loaded (a push woke the app before the network came up) — the last one kept, standing in. Main thread.
     func loadSessionOrCached(_ done: @escaping (GraineSessionConfig?) -> Void) {
         loadSession { [weak self] session in
-            done(session ?? self?.sessionCache.load())
+            done(session ?? self?.sessionStandingIn())
         }
+    }
+
+    /**
+     * THE SETTINGS A CONVERSATION STARTS ON WHEN IT CANNOT WAIT for this
+     * launch's: this launch's when they are here, else the ones kept from an
+     * earlier launch — nil with neither. The kept ones stand in for all that a
+     * conversation takes from its settings, not only where the agent is: the
+     * trait that names the customer (with it their memory choice and their
+     * identity token), the identifier kept out of the variables, the agent's
+     * default variables, and what the agent checks. Without that, a call
+     * answered as a push woke the app, or placed before the settings came, was
+     * nobody's: no memory, and "no user ID" in Call History. This launch's
+     * settings replace all of it as they arrive (`finishSession`). Main thread.
+     */
+    func sessionStandingIn() -> GraineSessionConfig? {
+        if let session = session { return session }
+        guard let kept = sessionCache.load() else { return nil }
+        usedKept = kept
+        identity.standIn(field: kept.identitySettings.field)
+        variables.setIdentityField(kept.identitySettings.field)
+        variables.setDashboardDefaults(kept.variables.mapValues { Optional($0) })
+        security.sessionCached(kept.security)
+        return kept
     }
 
     /// The session as it is, or the last one kept: for drawing before the network answers (a cold start's call screen).
@@ -2146,6 +2174,7 @@ public final class GraineInApp: ObservableObject {
      * failure: a call without a grant mints the old way. Main thread.
      */
     func warmCalls() {
+        guard session != nil else { return warmOnKeptSettings() }
         // An agent that requires a verified app refuses the grant without a pass: asked once the proof brings one (onProven).
         guard !security.awaitingRequiredProof() else { return }
         guard let (module, request) = rtcGrantRequest(callId: nil, session: session) else { return }
@@ -2159,6 +2188,41 @@ public final class GraineInApp: ObservableObject {
         // app its push woke before the session said: asked for again under who they are now (asks nothing if unchanged).
         // A ring never waits for a token, so neither does its grant.
         if let ringing = ringingCallId(self) { warmCalls(ringing: ringing, session: session) }
+    }
+
+    /**
+     * RIGHT AFTER THE APP OPENS, the next call's grant is asked for on the
+     * settings kept from an earlier launch, the moment the app says who the
+     * customer is: this launch's take a second or two, and a call tapped in
+     * them went the long way round for its credential. Only where the kept
+     * ones can vouch for what a grant carries: they name the trait that names
+     * the customer, and the agent asks no proof of the app or of its users — a
+     * request without it would be refused, or signed under the wrong verdict,
+     * and this launch's settings bring it. Those keep this grant while they
+     * say the same (`letGoOfWhatTheKeptSettingsAsked`). Nothing before the
+     * app's identify(). Main thread.
+     */
+    private func warmOnKeptSettings() {
+        guard identifiedHere, let kept = sessionCache.load(), !kept.security.proves, kept.security.userVerify == .off,
+              let (module, request) = rtcGrantRequest(callId: nil, session: kept, ahead: kept.identitySettings.field) else { return }
+        usedKept = kept
+        module.warmUp(request, log: rtcLog)
+    }
+
+    /**
+     * This launch's settings are here: what was asked for on the kept ones
+     * stands while they name the customer by the same trait and ask for no
+     * proof those did not. Else its grants go — whatever the old trait read,
+     * even the same text — and `warmCalls` asks again. Main thread.
+     */
+    private func letGoOfWhatTheKeptSettingsAsked(_ now: GraineSessionConfig) {
+        guard let kept = usedKept else { return }
+        usedKept = nil
+        let stands = kept.identitySettings.field == now.identitySettings.field
+            && (kept.security.proves || !now.security.proves)
+            && (kept.security.userVerify != .off || now.security.userVerify == .off)
+        guard !stands, let (module, request) = rtcGrantRequest(callId: nil, session: kept) else { return }
+        module.forgetPrepared(request)
     }
 
     /**
@@ -2469,10 +2533,12 @@ public final class GraineInApp: ObservableObject {
      * The id the call about to be placed with this agent carries: the one its
      * warm grant was asked for, while that grant is usable — so the call
      * mints at the gateway and names itself exactly as a web-route mint
-     * would. Nil: the call takes an id of its own. Main thread.
+     * would. Before this launch's settings are here, the ones kept on the
+     * device say who the customer is from now, as they do for the call itself
+     * (`sessionStandingIn`). Nil: the call takes an id of its own. Main thread.
      */
     func nextCallId() -> String? {
-        guard let (module, request) = rtcGrantRequest(callId: nil, session: session) else { return nil }
+        guard let (module, request) = rtcGrantRequest(callId: nil, session: sessionStandingIn()) else { return nil }
         return module.nextCallId(request)
     }
 
@@ -2481,9 +2547,10 @@ public final class GraineInApp: ObservableObject {
      * the customer is, and `callId` when the grant is for a call that rang —
      * or nil where a call would not try WebRTC: the module missing or unable
      * to run, no session yet, the dashboard's switch on the WebSocket, the app
-     * asking for it.
+     * asking for it. `ahead`: asked for before this launch's settings, the
+     * customer read by the trait the kept ones name (`identityFields`).
      */
-    private func rtcGrantRequest(callId: String?, session: GraineSessionConfig?) -> (GraineRtcModule, GraineRtcRequest)? {
+    private func rtcGrantRequest(callId: String?, session: GraineSessionConfig?, ahead: String? = nil) -> (GraineRtcModule, GraineRtcRequest)? {
         guard let module = rtcModule(), module.isSupported, let session = session,
               !(session.webcallAgentId.isEmpty && session.agentId.isEmpty) else { return nil }
         var requested = GraineCallTransport.auto
@@ -2492,7 +2559,7 @@ public final class GraineInApp: ObservableObject {
         #endif
         guard CallTransportChoice.decide(requested: requested, dashboard: session.calls?.audioTransport, rtcAvailable: true) == .webrtc else { return nil }
         let key = config.publishableKey
-        let identity = identityFields(callId: callId)
+        let identity = identityFields(callId: callId, ahead: ahead)
         let security = self.security
         var request = GraineRtcRequest(
             baseUrl: config.baseUrl,
@@ -2571,7 +2638,7 @@ public final class GraineInApp: ObservableObject {
             ("appVersion", .string(appVersion)),
             ("sdkVersion", .string(GraineVersion.name)),
         ]
-        if let value = f.value { fields.append(("identity", .object([("value", .string(value))]))) }
+        if let value = f.value { fields.append(("identity", IdentityWire.who(value, keptField: f.keptField))) }
         // An agent that verifies users takes a registration without the customer's identity token as anonymous — and
         // unlinks their rings from this phone: one the app has not given yet is asked for first (10 s at most, unseen).
         security.awaitMissingToken { [weak self] in

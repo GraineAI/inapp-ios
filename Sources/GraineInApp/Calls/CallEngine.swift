@@ -155,6 +155,66 @@ final class CallEngine {
          * one (`AppVerification.missingTokenWait`).
          */
         var answering: Bool = false
+        /**
+         * Who the customer is and every variable the agent receives, read again
+         * the moment the call's settings are chosen (`settled`). The agent's
+         * settings name the trait that identifies the customer and carry the
+         * agent's default variables: on the app's first launch there are none
+         * yet when the call is placed, and read only then it was nobody's. Nil
+         * keeps what the set-up was made with.
+         */
+        var reread: (() -> (identity: IdentityWire.Fields, variables: [(String, String)]))? = nil
+
+        /// The set-up on the settings chosen: who the customer is and the variables as they are now, and these settings for whatever asks next — one choice a call. Nothing changes without settings.
+        func settled(on session: GraineSessionConfig?) -> Setup {
+            guard let session = session else { return self }
+            var next = self
+            next.session = { $0(session) }
+            if let now = reread?() {
+                next.identity = now.identity
+                next.variables = now.variables
+                next.reread = nil
+            }
+            return next
+        }
+    }
+
+    /**
+     * A CALL'S SET-UP, for the call itself and for the leg prepared while it
+     * rings: the agent's key, its settings, who the customer is, what the agent
+     * is told. `own` are the call's own variables (startCall's, the push's),
+     * masked; `answering` a ring, whose answer never waits for an identity
+     * token (`Setup.answering`). Main thread.
+     */
+    static func setup(_ graine: GraineInApp, callId: String?, whoCalled: String, reason: String?, own: [String: String], answering: Bool) -> Setup {
+        // Before this launch's settings are here, the ones kept on the device stand in from now: they say who the customer
+        // is, and the call starts on them at once.
+        _ = graine.sessionStandingIn()
+        let read: (GraineInApp) -> (identity: IdentityWire.Fields, variables: [(String, String)]) = { graine in
+            (graine.identityFields(callId: callId), variables(sdk: graine.currentVariables(), whoCalled: whoCalled, reason: reason, own: own))
+        }
+        let now = read(graine)
+        var setup = Setup(
+            publishableKey: graine.config.publishableKey,
+            baseUrl: graine.config.baseUrl,
+            variables: now.variables,
+            contextFrame: { [weak graine] in graine?.currentContextFrame() },
+            session: sessionLoader(graine),
+            runAction: actionRunner(graine),
+            callVariables: variables(sdk: [:], whoCalled: whoCalled, reason: reason, own: own),
+            // Who the customer is, the install, the memory choice, the time zone — and this call's id, so Graine
+            // joins the conversation to the call it rang (or the app placed).
+            identity: now.identity,
+            // The app's declaration and the identity's proof on the ticket and the call session (APP-IDENTITY.md).
+            security: graine.security,
+            // The ticket or the mint carries the agent's server token; checked only here, never once the call is up.
+            tokens: graine.clientTokens,
+            // An answered ring never waits for an identity token the app has not given (the ring asked for one);
+            // a call the customer places does, 10 s at most.
+            answering: answering
+        )
+        setup.reread = { [weak graine] in graine.map(read) ?? now }
+        return setup
     }
 
     /// How a call's conversation ended.
@@ -231,7 +291,7 @@ final class CallEngine {
         var transportFrame: String
     }
 
-    private let setup: Setup
+    private var setup: Setup
     private let audio: CallAudioIO
     private let network: CallNetwork
     private let scheduler: CallScheduler
@@ -346,10 +406,13 @@ final class CallEngine {
 
     /**
      * WHERE A CALL'S SESSION COMES FROM (`Setup.session`). The session in
-     * memory, else the one kept on the device, starts the call at once — and
-     * the network refreshes it behind the call. Only with neither does the
-     * call wait for the network (0.3–1.2 s on a good day; up to its 15 s
-     * timeout on a bad one), the kept session still answering if that fails.
+     * memory, else the one kept on the device, starts the call at once — the
+     * one the customer places as the one they answer — and the network
+     * refreshes it behind the call. The kept one stands in fully
+     * (`GraineInApp.sessionStandingIn`, since the set-up was made): the call
+     * is the customer's. Only with neither does the call wait for the network
+     * (0.3–1.2 s on a good day; up to its 15 s timeout on a bad one), the
+     * kept session still answering if that fails.
      *
      * A kept session starts a call only when it says where the agent's socket
      * lives (`wsHost`): without it, the direct socket would guess Graine's
@@ -526,6 +589,7 @@ final class CallEngine {
             finish(.couldNotOpen("The agent's configuration could not be loaded."), closeSocket: false)
             return
         }
+        setup = setup.settled(on: session)
         let ticketUrl = URL(string: GraineProtocol.trimTrailingSlashes(setup.baseUrl) + "/api/embed/ticket")
         let fields = CallWire.ticketFields(
             publishableKey: setup.publishableKey,

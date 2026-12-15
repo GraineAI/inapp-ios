@@ -160,15 +160,19 @@ public struct GraineSessionConfig {
 /**
  * THE LAST SESSION, KEPT ON THE DEVICE — only what a cold start draws from: the
  * design, the appearance (heading, logo, accent), the calls and identity
- * settings and the agent's ids. A VoIP push can wake an app that has not run
- * since the phone restarted, with the network still coming up; the call screen
- * it opens is then drawn in the brand's design rather than a stranger's, and
- * the call still finds its agent. The dashboard's configuration, never anything
- * about a customer.
+ * settings, the agent's default variables and its ids. A VoIP push can wake an
+ * app that has not run since the phone restarted, with the network still coming
+ * up; the call screen it opens is then drawn in the brand's design rather than a
+ * stranger's, and the call still finds its agent and its customer
+ * (`GraineInApp.standIn`). The dashboard's configuration, never anything about a
+ * customer.
  */
 final class SessionCache {
-    /// `security` too: a ring that wakes a closed app knows, before the network answers, what the agent checks of it.
-    static let keys = ["agentId", "webcallAgentId", "appearance", "design", "wsHost", "identity", "memory", "calls", "pageVersion", "security"]
+    /// `security` too: a ring that wakes a closed app knows, before the network answers, what the agent checks of it. And
+    /// `variables`: a conversation that starts on these has the agent's defaults, as one on this launch's does.
+    static let keys = [
+        "agentId", "webcallAgentId", "appearance", "design", "wsHost", "identity", "memory", "calls", "pageVersion", "security", "variables",
+    ]
 
     private let file: URL?
     private let lock = NSLock()

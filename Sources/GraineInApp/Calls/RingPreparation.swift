@@ -125,20 +125,9 @@ extension GraineCalls {
         let requested = config.callTransport
         let whoCalled = CallEngine.whoCalled(hosted: call.hosted)
         let own = GraineCalls.maskedVariables(call.variables)
-        let setup = CallEngine.Setup(
-            publishableKey: agent.config.publishableKey,
-            baseUrl: agent.config.baseUrl,
-            variables: CallEngine.variables(sdk: agent.currentVariables(), whoCalled: whoCalled, reason: call.reason, own: own),
-            contextFrame: { nil },
-            session: CallEngine.sessionLoader(agent),
-            runAction: { _, _, answer in answer(.refused("")) },
-            callVariables: CallEngine.variables(sdk: [:], whoCalled: whoCalled, reason: call.reason, own: own),
-            identity: agent.identityFields(callId: call.callId),
-            security: agent.security,
-            tokens: agent.clientTokens,
-            // The answer takes this leg: its mint never waits for an identity token the app has not given.
-            answering: true
-        )
+        // The very set-up the answer makes, so the answer takes this leg. Its mint never waits for an identity token the
+        // app has not given.
+        let setup = CallEngine.setup(agent, callId: call.callId, whoCalled: whoCalled, reason: call.reason, own: own, answering: true)
         let debug = agent.config.debug
         RingPreparation.shared.watch(self)
         setup.session { [weak self] session in
@@ -149,7 +138,7 @@ extension GraineCalls {
                 // A call that rang: its mint's answer brings a grant for exactly this call — kept, so a mint made for it
                 // once it is answered (a leg made then, a redial) goes to the telephony gateway; only an answer without
                 // one has it asked for on its own. One request to the web route per ring.
-                var request = CallConversation.rtcRequest(setup: setup, session: session, debug: debug)
+                var request = CallConversation.rtcRequest(setup: setup.settled(on: session), session: session, debug: debug)
                 request.rang = true
                 let leg = module.makeCall(request)
                 RingPreparation.shared.put(call.callId, leg, mint: request.mintBody(""))

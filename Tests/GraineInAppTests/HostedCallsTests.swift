@@ -42,11 +42,13 @@ import Testing
             "memory": ["enabled": true],
             "calls": ["hosted": true],
             "variables": ["plan": "Pro"],
+            "friction": ["stall_seconds": 30],
         ])
         #expect(session.identity == GraineIdentitySettings(field: "phone", devicesPerUser: 1))
         #expect(session.memoryEnabled == true)
         #expect(session.calls?.hosted == true)
-        #expect(Set(session.cacheable.keys) == ["agentId", "identity", "memory", "calls"], "variables are not kept on disk")
+        #expect(Set(session.cacheable.keys) == ["agentId", "identity", "memory", "calls", "variables"],
+                "what a cold start draws, and a call that starts on it: the agent's default variables too, the rest is not kept")
         let older = GraineSessionConfig.parse(["agentId": "a1"])
         #expect(older.identity == nil && older.memoryEnabled == nil && older.calls == nil)
         #expect(older.identitySettings.field == "user_id")

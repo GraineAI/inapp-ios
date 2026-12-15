@@ -119,6 +119,27 @@ import CallKit
         #expect(phone.module.requests.isEmpty, "nothing is prepared for it")
     }
 
+    /// The simulator's CallKit resets as a ring hands it the agent's name and icon. On a slow first launch that came before
+    /// the ring had said why it ends, and the screen offered to call back a call nobody had missed.
+    @Test func aResetOfTheSimulatorsCallServiceMakesNoMissedCall() async throws {
+        let phone = Phone(mic: .granted)
+        let service = CXProvider(configuration: CXProviderConfiguration())
+        defer { service.invalidate(); phone.rig.sandbox.clean() }
+        var completed = 0
+        phone.calls.reportIncomingCall(payload: ["type": "agent_call", "call_id": "call_ring_3", "caller_name": "Asha", "hosted": "1"]) { completed += 1 }
+        phone.calls.providerDidReset(service)
+        await settle()
+        #expect(completed == 1)
+        #expect(phone.app.heard == ["ringing", "ended failed", "failed | \(SimulatorCalls.failure) | call_ring_3"], "said once")
+        #expect(phone.calls.missedCall == nil)
+        #expect(phone.calls.endNotice == "Calls need a real iPhone")
+
+        let id = try #require(phone.calls.startCall(reason: "support"))
+        phone.calls.providerDidReset(service)
+        await settle()
+        #expect(Array(phone.app.heard.dropFirst(3)) == ["connecting", "ended failed", "failed | \(SimulatorCalls.failure) | \(id)"])
+    }
+
     @Test func aPushThatIsNoCallSaysSoAsOnAPhone() async {
         let phone = Phone()
         defer { phone.rig.sandbox.clean() }

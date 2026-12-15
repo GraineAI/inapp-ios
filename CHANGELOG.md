@@ -1,3 +1,22 @@
+## 0.15.9
+
+- **A call tapped the moment your app opens is the signed-in user's.** The agent's settings load as the app opens, and
+  they say which of the traits you give `identify(...)` names the user. A call placed before they were there started
+  without the user: Call History said that the app sent no user ID, and the agent did not remember them. The call still
+  starts at once, on the settings the phone kept from the last launch, and it now carries the user, their memory choice,
+  their identity token and the agent's default variables.
+- **A call tapped in the first seconds after your app opens connects sooner.** What a call needs to reach the agent is
+  now asked for as soon as your app says who the user is, instead of once the agent's settings have loaded. If the
+  network loses that request, the SDK asks again after a second and a half.
+- **A call that Graine rings starts the moment it is answered, as before.** When the ring woke a closed app, the call now
+  carries all of that too.
+- **The chat carries the user as well** when the settings cannot be loaded and it connects on the ones the phone kept.
+- Call `identify(...)` as soon as your app knows who is signed in, right after `configure`. Nothing else to change.
+- **A ring your app hands over on the iPhone Simulator always ends as `failed`**, saying that calls need a real iPhone.
+  When the Simulator reset its own call service in that moment, the ring could end as `missed`, and `GraineCallView`
+  offered to call back.
+- Update `GraineInAppRTC` beside `GraineInApp`, both to 0.15.9.
+
 ## 0.15.8
 
 - **On the iPhone Simulator, a call says that calls need a real iPhone.** Apple's Simulator has no call screen: it ends

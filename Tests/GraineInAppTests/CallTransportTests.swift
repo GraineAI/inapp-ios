@@ -47,6 +47,8 @@ final class FakeRtcModule: GraineRtcModule {
     /// What startCall asked for its id with, and what this module answers.
     private(set) var nextCallIdRequests: [GraineRtcRequest] = []
     var nextCallIdAnswer: String?
+    /// How often what it had prepared for the agent was let go.
+    private(set) var forgotten = 0
 
     func makeCall(_ request: GraineRtcRequest) -> GraineRtcCall {
         requests.append(request)
@@ -64,6 +66,8 @@ final class FakeRtcModule: GraineRtcModule {
         nextCallIdRequests.append(request)
         return nextCallIdAnswer
     }
+
+    func forgetPrepared(_ request: GraineRtcRequest) { forgotten += 1 }
 
     var call: FakeRtcCall? { calls.last }
 }

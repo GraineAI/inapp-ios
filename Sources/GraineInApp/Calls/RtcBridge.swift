@@ -471,6 +471,13 @@ import Foundation
      */
     func nextCallId(_ request: GraineRtcRequest) -> String?
     /**
+     * What was prepared for the agent `request` names — its next call's, a
+     * ringing call's — was asked for on settings that no longer stand: this
+     * launch's name the customer by another trait, or ask for proof it went
+     * without. Let go, with anything on its way; the next `warmUp` asks again.
+     */
+    func forgetPrepared(_ request: GraineRtcRequest)
+    /**
      * CallKit took the call's audio session back (`didDeactivate`) with no leg
      * left to tell — the call it was for is over. The module's view of the
      * session must follow, or the next call's start believes a session active
@@ -484,6 +491,8 @@ import Foundation
     func warmUp(_ request: GraineRtcRequest, log: ((String) -> Void)?) {}
     /// A module without grants: every call takes an id of its own.
     func nextCallId(_ request: GraineRtcRequest) -> String? { nil }
+    /// A module with nothing prepared has nothing to let go.
+    func forgetPrepared(_ request: GraineRtcRequest) {}
     /// A module that keeps no view of the audio session.
     func audioSessionDeactivated() {}
 }
@@ -562,14 +571,18 @@ enum RtcMintBody {
     /**
      * What makes two mints the same call: the body without what renews on
      * its own — the app's declaration (its pass is renewed daily) and the
-     * user pass (hourly). Who is calling, the identity token included, stays:
-     * a call prepared with another token is not the call placed now.
+     * user pass (hourly) — and without whose settings said which trait names
+     * the customer: a ring prepared on the kept ones and answered once this
+     * launch's are here is the same customer's. Who is calling, the identity
+     * token included, stays: a call prepared with another token is not the
+     * call placed now.
      */
     static func stable(_ body: Data) -> Data {
         guard var object = JSON.object(from: body) else { return body }
         object.removeValue(forKey: "app")
         if var identity = object["identity"] as? [String: Any] {
             identity.removeValue(forKey: "pass")
+            identity.removeValue(forKey: "field")
             object["identity"] = identity
         }
         return JSON.string(from: object, sortedKeys: true).map { Data($0.utf8) } ?? body

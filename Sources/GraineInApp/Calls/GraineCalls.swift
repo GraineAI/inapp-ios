@@ -961,26 +961,9 @@ public final class GraineCalls: NSObject, ObservableObject {
         audio.onFailure = { [weak self] message in
             DispatchQueue.main.async { self?.audioFailed(message, uuid: uuid) }
         }
-        let setup = CallEngine.Setup(
-            publishableKey: graine.config.publishableKey,
-            baseUrl: graine.config.baseUrl,
-            variables: CallEngine.variables(sdk: graine.currentVariables(), whoCalled: whoCalled, reason: reason, own: own),
-            contextFrame: { [weak graine] in graine?.currentContextFrame() },
-            // The session in memory or kept on the device starts the call at once; the network refreshes it behind.
-            session: CallEngine.sessionLoader(graine),
-            runAction: CallEngine.actionRunner(graine),
-            callVariables: CallEngine.variables(sdk: [:], whoCalled: whoCalled, reason: reason, own: own),
-            // Who the customer is, the install, the memory choice, the time zone — and this call's id, so Graine
-            // joins the conversation to the call it rang (or the app placed).
-            identity: graine.identityFields(callId: callId),
-            // The app's declaration and the identity's proof on the ticket and the call session (APP-IDENTITY.md).
-            security: graine.security,
-            // The ticket or the mint carries the agent's server token; checked only here, never once the call is up.
-            tokens: graine.clientTokens,
-            // An answered ring never waits for an identity token the app has not given (the ring asked for one);
-            // a call the customer places does, 10 s at most.
-            answering: direction == .incoming
-        )
+        // It starts at once, on the settings kept on the device if this launch's are not here, and is the customer's
+        // either way (CallEngine.setup, sessionLoader).
+        let setup = CallEngine.setup(graine, callId: callId, whoCalled: whoCalled, reason: reason, own: own, answering: direction == .incoming)
         let scheduler = DispatchCallScheduler()
         let engine = CallConversation(
             setup: setup,
@@ -1751,6 +1734,9 @@ enum GraineCallIcon {
 
 extension GraineCalls: CXProviderDelegate {
     public func providerDidReset(_ provider: CXProvider) {
+        // The simulator's CallKit resets when a ring hands it the agent's name and icon, at times before the ring has said
+        // why it ends. It holds none of the SDK's calls: the ring ends as every call there, not as one somebody missed.
+        if SimulatorCalls.here, machine.state.isLive { return failOnSimulator() }
         GraineLog.warning("Calls: CallKit reset its provider, which ends every call (provider_reset).")
         // Its end first — its cause on the channel still up — then the hang-up.
         transition(.reset)
