@@ -663,7 +663,7 @@ public final class GraineInApp: ObservableObject {
             }
             #endif
             if surface == .voice || agent !== self {
-                if agent.chat.isOpen { agent.chat.close() }
+                if agent.chat.isOpen { agent.chat.yieldConversation() }
             }
         }
     }

@@ -248,7 +248,9 @@ public final class GraineChat: ObservableObject {
             // The app's declaration and the identity's proof on the ticket (APP-IDENTITY.md).
             security: graine.security,
             // The ticket carries the agent's server token; checked only here, never on the open socket.
-            tokens: graine.clientTokens
+            tokens: graine.clientTokens,
+            // Which agent's chat, and what became of it (`GraineConfig.debug`).
+            log: graine.config.debug ? { [name = graine.name] in GraineLog.trace("chat \"\(name)\": \($0)") } : nil
         )
         connection = ChatConnection(setup: setup, network: network, scheduler: scheduler, closeDelaySeconds: closeDelay) { [weak self] event in
             self?.event(event)
@@ -299,6 +301,15 @@ public final class GraineChat: ObservableObject {
     func closeConnection() {
         isOpen = false
         connection.close()
+    }
+
+    /// Another conversation is starting — a voice call, another agent's chat: one at a time. As `close()`, and the log says why.
+    func yieldConversation() {
+        graine.onMain {
+            self.openedSize = nil
+            self.isOpen = false
+            self.connection.close("closed: another agent's chat, or a voice call, started; one conversation runs at a time")
+        }
     }
 
     /**
@@ -695,7 +706,7 @@ public final class GraineChat: ObservableObject {
             onRated?(answer)
         case .refused(let refusal):
             // Loud for the app: an app to list or prove, a key to replace, a provider to fix — never the customer's problem.
-            GraineLog.warning("The chat was refused (\(refusal.code.wire)\(refusal.reason.map { ", \($0)" } ?? "")): \(refusal.message)")
+            GraineLog.warning("chat \"\(graine.name)\": refused (\(refusal.code.wire)\(refusal.reason.map { ", \($0)" } ?? "")): \(refusal.message)")
             graine.notifyListeners { $0.onError(refusal.message) }
         case .opened:
             graine.conversationLive(chat: true)

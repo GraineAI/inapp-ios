@@ -180,6 +180,8 @@ final class ChatRig {
     private(set) var events: [ChatConnection.Event] = []
     /// Hears each event as it happens, as an app's own code would.
     var heard: (ChatConnection.Event) -> Void = { _ in }
+    /// What `debug` prints for this chat.
+    private(set) var log: [String] = []
     lazy var chat: ChatConnection = ChatConnection(
         setup: ChatConnection.Setup(
             publishableKey: "pk_test_chat",
@@ -189,7 +191,8 @@ final class ChatRig {
             contextFrame: { [unowned self] in self.contextFrame },
             session: { [unowned self] done in done(self.session) },
             runAction: { [unowned self] name, args, answer in self.actionRunner(name, args, answer) },
-            now: { Date(timeIntervalSince1970: 2_000) }
+            now: { Date(timeIntervalSince1970: 2_000) },
+            log: { [unowned self] in self.log.append($0) }
         ),
         network: network,
         scheduler: scheduler,
@@ -428,6 +431,79 @@ final class ChatRig {
         #expect(rig.network.sockets.count == 2)
         rig.network.socket!.open()
         #expect(rig.chat.status == .connected)
+    }
+
+    /// With `debug` on, a chat that shows nothing says why: the words the Android SDK logs.
+    @Test func aChatOpenedDuringACallSaysWhatItWaitsForAndThenThatItConnects() throws {
+        let rig = ChatRig()
+        rig.chat.hold("native-call")
+        #expect(rig.log.isEmpty, "nobody was in the chat")
+        rig.chat.open()
+        rig.chat.open()
+        #expect(rig.log == ["waiting for the call to end; it connects then"], "said once")
+        rig.chat.release("native-call")
+        rig.network.socket!.open()
+        rig.network.socket!.frame(["type": "text", "data": "<beginning_of_stream>Welcome<end_of_stream>"])
+        #expect(rig.log == [
+            "waiting for the call to end; it connects then", "opening", "connected", "the agent's first message arrived",
+        ])
+        rig.chat.hold("native-call")
+        #expect(rig.log.last == "on hold: a call started; it connects again when the call is over")
+        rig.chat.release("native-call")
+        #expect(rig.log.last == "opening")
+    }
+
+    @Test func theLogSaysWhyAChatIsNotThere() throws {
+        let away = ChatRig()
+        away.chat.hold("background")
+        away.chat.send("Hello")
+        #expect(away.log == ["waiting for the app to come to the front; it connects then"])
+
+        let rig = ChatRig()
+        let socket = rig.connect()
+        rig.scheduler.advance(2.1)
+        #expect(rig.log.last == "no message from the agent after 2 s; if none follows, check its welcome message in the dashboard")
+        socket.fail("The network went.")
+        #expect(rig.log.suffix(2) == ["the connection closed (no code: The network went.)", "trying again in 1.0 s"])
+        rig.scheduler.advance(1.1)
+        #expect(rig.log.last == "opening again")
+        rig.network.socket!.open()
+        rig.network.socket!.frame(["type": "history", "continued": true, "turns": [["id": "h1", "role": "user", "text": "hello", "at": "2026-10-14T05:00:00Z"], ["id": "h2", "role": "assistant", "text": "Hi Asha", "at": "2026-10-14T05:00:05Z"]]])
+        #expect(rig.log.last == "the user's earlier conversation goes on (2 messages), so there is no new welcome message")
+        rig.chat.hold("background")
+        #expect(rig.log.last == "on hold: the app went to the background; it connects again when the app is back")
+        rig.chat.release("background")
+        rig.chat.close()
+        #expect(rig.log.last == "closed by the app, or by its close button")
+        let lines = rig.log.count
+        rig.chat.close()
+        #expect(rig.log.count == lines, "it was closed already")
+
+        let left = ChatRig()
+        left.online()
+        left.chat.shown(false)
+        left.scheduler.advance(15.1)
+        #expect(left.log.last == "closed: no screen has shown it for 15 s")
+    }
+
+    @Test func aChatThatNeverConnectsSaysSoAndGivesUp() throws {
+        let rig = ChatRig()
+        rig.session = nil
+        rig.chat.open()
+        #expect(rig.log == ["opening", "could not connect: The agent's configuration could not be loaded.", "trying again in 1.0 s"])
+        for wait in [1.1, 2.1, 4.1, 8.1, 15.1, 15.1] { rig.scheduler.advance(wait) }
+        #expect(rig.log.last == "gave up: every try to connect failed; open() or a message tries again")
+    }
+
+    @Test func theLogNeverCarriesWhatWasSaid() throws {
+        let rig = ChatRig()
+        let socket = rig.online()
+        rig.chat.send("my PAN is ABCDE1234F")
+        socket.frame(["type": "text", "data": "<beginning_of_stream>Thank you Asha, ABCDE1234F<end_of_stream>"])
+        socket.frame(["type": "history", "continued": true, "turns": [["id": "h1", "role": "user", "text": "my PAN is ABCDE1234F", "at": "2026-10-14T05:00:00Z"]]])
+        rig.chat.close()
+        #expect(!rig.log.isEmpty)
+        #expect(!rig.log.contains { $0.contains("ABCDE") || $0.contains("Asha") || $0.contains("P-1") })
     }
 
     @Test func aHoldOnAChatNobodyIsInBringsNothingBack() throws {

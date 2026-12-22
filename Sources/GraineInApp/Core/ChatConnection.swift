@@ -64,6 +64,8 @@ final class ChatConnection {
         var security: EmbedProof? = nil
         /// The agent's server tokens: the ticket carries one when they are in play (CLIENT-TOKENS.md); nil sends none.
         var tokens: ClientTokens? = nil
+        /// A line for the app's developer (`GraineConfig.debug`): what became of the chat, never what was said. Nil keeps quiet.
+        var log: ((String) -> Void)? = nil
     }
 
     typealias Status = GraineChatStatus
@@ -180,6 +182,8 @@ final class ChatConnection {
     private var owner: String?
     /// A ticket was asked for at least once, so `owner` says whose the connection is.
     private var ownerKnown = false
+    /// The log has said how this connection began: with the agent's first message, or an earlier conversation.
+    private var begun = false
 
     init(
         setup: Setup,
@@ -206,6 +210,7 @@ final class ChatConnection {
     /// The customer is in the chat: connect, and stay connected.
     func open() {
         scheduler.run { [self] in
+            if paused && !wanted { logWaiting() }
             wanted = true
             noteActivity()
             guard !paused else { return }
@@ -216,9 +221,12 @@ final class ChatConnection {
         }
     }
 
-    /// The customer left the chat: hang up, and do not come back on our own. The transcript stays.
-    func close() {
-        scheduler.run { [self] in hangUp() }
+    /// The customer left the chat: hang up, and do not come back on our own. The transcript stays. `why` is for the log.
+    func close(_ why: String = "closed by the app, or by its close button") {
+        scheduler.run { [self] in
+            if wanted { log(why) }
+            hangUp()
+        }
     }
 
     /**
@@ -256,6 +264,11 @@ final class ChatConnection {
     func hold(_ reason: String) {
         scheduler.run { [self] in
             guard holds.insert(reason).inserted else { return }
+            if phase != .idle || retryTimer != nil {
+                log(reason == GraineChat.holdNativeCall
+                    ? "on hold: a call started; it connects again when the call is over"
+                    : "on hold: the app went to the background; it connects again when the app is back")
+            }
             teardown(sendStop: true, reason: nil)
             setStatus(.idle)
         }
@@ -426,6 +439,7 @@ final class ChatConnection {
         generation += 1
         let mine = generation
         phase = .preparing
+        log(attempt == 0 ? "opening" : "opening again")
         transport = nil
         disconnected = false
         if refusal != nil {
@@ -534,6 +548,8 @@ final class ChatConnection {
         attempt = 0
         transport = via
         wasOnline = true
+        begun = false
+        log("connected")
         // THE AGENT'S OPENING FIRST: what the customer says now waits for it, and then goes, in order. Sent at once, it
         // reached Graine before the welcome was said, and the welcome came back under the customer's first line as if
         // it answered it (a client's app, 10 Dec 2026: "hello", then the welcome, then the reply). Held before anyone
@@ -556,6 +572,7 @@ final class ChatConnection {
     private func sendHeld() {
         guard holding else { return }
         holding = false
+        if !begun { log("no message from the agent after \(Int(ChatWire.openingWaitSeconds)) s; if none follows, check its welcome message in the dashboard") }
         holdTimer?.cancel()
         holdTimer = nil
         flushQueue()
@@ -579,6 +596,7 @@ final class ChatConnection {
         case .preparing:
             failedToOpen(detail ?? "The conversation could not be opened.")
         case .open:
+            log("the connection closed (\(code.map(String.init) ?? "no code")\(detail.map { ": \($0)" } ?? ""))")
             teardown(sendStop: false, reason: detail ?? "The connection was lost.")
             // Graine let the conversation go (idle, or its time limit) — by its code, however the socket reported it.
             let graineEnded = code.map { ChatWire.endedByGraine.contains($0) } ?? false
@@ -595,6 +613,7 @@ final class ChatConnection {
     }
 
     private func failedToOpen(_ why: String) {
+        log("could not connect: \(why)")
         teardown(sendStop: false, reason: why)
         reconnectOrGiveUp()
     }
@@ -623,12 +642,14 @@ final class ChatConnection {
             return
         }
         guard attempt < ChatWire.reconnectDelays.count else {
+            log("gave up: every try to connect failed; open() or a message tries again")
             attempt = 0
             setStatus(.failed)
             failQueued()
             return
         }
         let delay = ChatWire.reconnectDelays[attempt]
+        log("trying again in \(delay) s")
         attempt += 1
         setStatus(.reconnecting(attempt: attempt))
         retryTimer = scheduler.after(delay) { [weak self] in
@@ -748,6 +769,7 @@ final class ChatConnection {
 
     /// No window showed it for the close delay: hung up as `close` does. The lines stay; the next open or message connects again.
     private func letGo() {
+        log("closed: no screen has shown it for \(Int(closeDelay)) s")
         hangUp()
         onEvent(.letGo)
     }
@@ -772,6 +794,7 @@ final class ChatConnection {
             // replies suggested for the turn before are spent.
             if chunk.startsTurn { agentTurnStarts() }
             if !chunk.text.isEmpty {
+                begins("the agent's first message arrived")
                 if transcript.agentChunk(chunk.text, now: setup.now()).began { quickReplies = [] }
                 agentTyping = false
                 answered()
@@ -803,6 +826,7 @@ final class ChatConnection {
         case let .appAction(id, name, arguments):
             runAction(id: id, name: name, arguments: arguments)
         case .history(let turns):
+            begins("the user's earlier conversation goes on (\(turns.count) messages), so there is no new welcome message")
             // The conversation continues: the earlier turns, before any agent message. Never announced as new ones.
             if transcript.restore(turns) {
                 quickReplies = []
@@ -835,6 +859,7 @@ final class ChatConnection {
 
     /// The agent's next turn begins: the one still open is over, and the replies offered for it go.
     private func agentTurnStarts() {
+        begins("the agent's first message arrived")
         quickReplies = []
         if let done = transcript.agentTurnEnded() { onEvent(.agentTurnEnded(done)) }
         transcript.agentBegan()
@@ -893,6 +918,7 @@ final class ChatConnection {
         }
         // Held for the agent's opening on an open connection: it goes with the rest once that is over.
         if phase == .open { return }
+        if paused && !wanted { logWaiting() }
         wanted = true
         guard !paused else { return }
         if retryTimer != nil {
@@ -942,6 +968,24 @@ final class ChatConnection {
     }
 
     // MARK: - Helpers
+
+    /// What became of the chat, in the words the Android SDK logs. Never what was said.
+    private func log(_ what: @autoclosure () -> String) {
+        setup.log?(what())
+    }
+
+    /// The customer came into a chat that is held down: what it waits for.
+    private func logWaiting() {
+        log(holds.contains(GraineChat.holdNativeCall)
+            ? "waiting for the call to end; it connects then"
+            : "waiting for the app to come to the front; it connects then")
+    }
+
+    private func begins(_ how: @autoclosure () -> String) {
+        guard !begun else { return }
+        begun = true
+        log(how())
+    }
 
     private func setStatus(_ next: Status) {
         guard status != next else { return }

@@ -1,3 +1,12 @@
+## 0.15.11
+
+- **With `debug: true`, the log says what each chat is doing**, in the Xcode console:
+  `chat "support": waiting for the call to end; it connects then`, `connected`, `the agent's first message arrived`, and
+  the reason when a chat closes. What the user and the agent say is not in these lines.
+- **The log names the agent of a chat that Graine refused.** That line is there with or without `debug`.
+- Chats and calls work as in 0.15.10. Nothing to change in your app. Update `GraineInAppRTC` beside `GraineInApp`, both to
+  0.15.11.
+
 ## 0.15.10
 
 - **A Talk button of your own works after your app was opened with no network.** The agent cannot load then, and
