@@ -161,6 +161,12 @@ final class ChatConnection {
     private var attempt = 0
     private var openTimer: CallTimer?
     private var pingTimer: CallTimer?
+    private var livenessTimer: CallTimer?
+    /// When the last frame arrived, and what the customer said since: nothing tells yet that it reached Graine (`armLiveness`).
+    private var lastInbound = 0.0
+    private var unheard: [(id: String, text: String)] = []
+    /// When the first ping since that frame went out; nil while none waits for its answer.
+    private var asked: Double?
     /// The agent's opening is not over: what the customer says waits in the queue until it is (`sendHeld`).
     private var holding = false
     private var holdTimer: CallTimer?
@@ -387,6 +393,7 @@ final class ChatConnection {
         scheduler.run { [self] in
             transcript.clear()
             queue = []
+            unheard = []
             freshConversation()
             onEvent(.changed)
         }
@@ -474,20 +481,23 @@ final class ChatConnection {
             openSocket(session: session, ticket: nil, variables: variables, mine: mine)
             return
         }
-        ConversationTicket.ask(url: url, fields: { fields }, security: setup.security, tokens: setup.tokens, network: network) { [weak self] outcome in
+        ConversationTicket.ask(
+            url: url, fields: { fields }, security: setup.security, tokens: setup.tokens, network: network, scheduler: scheduler,
+            again: { [weak self] in self?.log("no answer yet: asked once more, on a new connection") }
+        ) { [weak self] outcome in
             self?.scheduler.run {
                 guard let self = self, mine == self.generation, self.phase == .preparing else { return }
                 switch outcome {
                 case let .ticket(ticket, wsUrl):
                     self.openSocket(session: session, ticket: (ticket, wsUrl), variables: variables, mine: mine)
-                case .direct(let status) where status == 429:
-                    // BUSY — the ticket route's rate limit, or the workspace's chats at their cap: the direct socket is
-                    // refused too where the ticket's proof is required, and under load it is one more connection for
-                    // nothing. This try fails; the reconnect ladder waits and asks again.
-                    self.failedToOpen("Graine is busy right now — trying again shortly.")
-                case .direct:
-                    // Any other non-2xx — a 503 says tickets are not offered here — or a network error: the direct socket.
-                    self.openSocket(session: session, ticket: nil, variables: variables, mine: mine)
+                case .direct(let status):
+                    // None for now: this try fails, and the reconnect ladder waits and asks again. None at all, on a
+                    // deployment that gives no tickets (503, no such route): the direct socket.
+                    if let why = ConversationTicket.notNow(status) {
+                        self.failedToOpen(why)
+                    } else {
+                        self.openSocket(session: session, ticket: nil, variables: variables, mine: mine)
+                    }
                 case .refused(let error):
                     self.refused(error)
                 }
@@ -563,6 +573,8 @@ final class ChatConnection {
         // A screen set before the chat opened is the whole context for the agent's first words.
         if let frame = setup.contextFrame(), let text = CallWire.appContextFrame(frame) { write(text) }
         schedulePing()
+        lastInbound = scheduler.now
+        armLiveness(CallWire.livenessSeconds)
         setStatus(.connected)
         onEvent(.opened(via))
     }
@@ -581,8 +593,38 @@ final class ChatConnection {
     private func schedulePing() {
         pingTimer = scheduler.after(CallWire.pingSeconds) { [weak self] in
             guard let self = self, self.phase == .open else { return }
+            if self.asked == nil { self.asked = self.scheduler.now }
             self.write(CallWire.pingFrame)
             self.schedulePing()
+        }
+    }
+
+    /**
+     * NOTHING HAS ARRIVED FOR TWO PING PERIODS: the line is gone — Graine
+     * answers every ping. TCP would go on believing for many minutes, the
+     * customer's message shown as sent and never answered. So it is a drop,
+     * which the chat comes back from, and what the customer said since the last
+     * frame goes again on the next connection.
+     *
+     * Only what was asked can go unanswered: while the phone had the app asleep
+     * (`endOnBackground: false`) no ping went out, and that quiet says nothing.
+     * So a ping has had its own period to be answered, whatever the clock says.
+     */
+    private func armLiveness(_ seconds: Double) {
+        livenessTimer = scheduler.after(seconds) { [weak self] in
+            guard let self = self, self.phase == .open else { return }
+            let now = self.scheduler.now
+            let left = max(self.lastInbound + CallWire.livenessSeconds, (self.asked ?? now) + CallWire.pingSeconds) - now
+            // Within a millisecond is over: what a clock rounds away must not wait again, and again.
+            guard left <= 0.001 else {
+                self.armLiveness(left)
+                return
+            }
+            self.log("the connection closed (nothing arrived for \(Int(CallWire.livenessSeconds)) seconds)")
+            for line in self.unheard { self.transcript.setDelivery(line.id, .sending) }
+            self.queue.insert(contentsOf: self.unheard, at: 0)
+            self.teardown(sendStop: false, reason: "The connection was lost.")
+            self.reconnectOrGiveUp()
         }
     }
 
@@ -666,9 +708,12 @@ final class ChatConnection {
         generation += 1
         let wasOpen = phase == .open
         phase = .idle
-        for timer in [openTimer, pingTimer, retryTimer, replyTimer, holdTimer] { timer?.cancel() }
+        for timer in [openTimer, pingTimer, livenessTimer, retryTimer, replyTimer, holdTimer] { timer?.cancel() }
         openTimer = nil
         pingTimer = nil
+        livenessTimer = nil
+        asked = nil
+        unheard = []
         holdTimer = nil
         holding = false
         retryTimer = nil
@@ -777,7 +822,11 @@ final class ChatConnection {
     // MARK: - What the agent sends
 
     private func received(_ raw: String, mine: Int) {
-        guard mine == generation, phase == .open, let frame = ChatInbound.parse(raw) else { return }
+        guard mine == generation, phase == .open else { return }
+        lastInbound = scheduler.now
+        asked = nil
+        unheard = []
+        guard let frame = ChatInbound.parse(raw) else { return }
         if case .ignored = frame { return }
         if case .session(let id) = frame {
             // This connection's session (history.json `sessionFrame`): what it carried so far takes it. Nothing said.
@@ -905,8 +954,9 @@ final class ChatConnection {
         // The customer has moved on — past the replies the agent suggested, and past a conversation that had ended.
         freshConversation()
         if phase == .open && !holding {
-            _ = transcript.customerSaid(words, delivery: .sent, now: setup.now())
+            let turn = transcript.customerSaid(words, delivery: .sent, now: setup.now())
             write(ChatWire.textFrame(words))
+            unheard.append((turn.id, words))
             startAwaiting()
             return
         }
@@ -938,6 +988,7 @@ final class ChatConnection {
         queue = []
         for item in waiting {
             write(ChatWire.textFrame(item.text))
+            unheard.append(item)
             transcript.setDelivery(item.id, .sent)
         }
         startAwaiting()

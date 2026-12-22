@@ -18,6 +18,8 @@ enum CallWire {
     /// Who is on the socket, in the init frame.
     static let client = "graine-ios-sdk"
     static let pingSeconds = 25.0
+    /// A live line is never this quiet: Graine answers every ping. Nothing at all for two ping periods and it is gone, whatever TCP still believes.
+    static let livenessSeconds = 2 * pingSeconds
     /// A socket that has not opened by then has failed.
     static let socketOpenTimeoutSeconds = 15.0
     /// The runtime waits this long for an app action's answer, then tells the model it did not happen.

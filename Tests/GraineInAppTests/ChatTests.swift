@@ -268,6 +268,56 @@ final class ChatRig {
         #expect(socket.url.absoluteString == "wss://ws.graine.ai/chat/v1/web-1?text_chat=1&context_token=" + GraineProtocol.encode(token))
     }
 
+    @Test func aDeploymentWithNoSuchRouteIsReachedOnTheDirectSocketToo() throws {
+        let rig = ChatRig()
+        rig.network.ticket = (404, "<html>Not found</html>")
+        rig.chat.open()
+        #expect(try #require(rig.network.socket).url.absoluteString.hasPrefix("wss://ws.graine.ai/chat/v1/web-1?text_chat=1"))
+    }
+
+    @Test func noAnswerOrAServerInTroubleFailsTheTryAndTheNextAsksAgain() throws {
+        // 22 December 2026: a ticket request nobody answered was followed by the direct socket, which Graine refuses
+        // without a ticket's proof — a wait for a certain no before the next try.
+        for (status, why) in [(0, "Graine did not answer."), (500, "Graine could not start the chat (HTTP 500)."),
+                              (502, "Graine could not start the chat (HTTP 502)."), (504, "Graine could not start the chat (HTTP 504).")] {
+            let rig = ChatRig()
+            rig.network.replies["/api/embed/ticket"] = (status, nil)
+            rig.chat.send("hello")
+            #expect(rig.network.sockets.isEmpty, "no direct socket after \(status)")
+            #expect(rig.log.contains("could not connect: \(why)"))
+            #expect(rig.network.posts.count == 1, "asked once: it failed, it was not lost")
+            #expect(rig.chat.transcript.turns.map(\.delivery) == [.sending], "still waiting")
+            rig.network.replies["/api/embed/ticket"] = nil
+            rig.scheduler.advance(1.3)
+            let socket = try #require(rig.network.socket, "the ladder's next try")
+            #expect(socket.protocols == ["graine.embed.v1", "tkt-1"])
+        }
+    }
+
+    @Test func aTicketRequestNobodyAnswersIsAskedAgainOnAConnectionOfItsOwn() throws {
+        // The connection the first went on was dead: nothing comes back until its time is out, ten seconds on.
+        let rig = ChatRig()
+        rig.network.holdTickets = true
+        rig.chat.open()
+        rig.scheduler.advance(1.4)
+        #expect(rig.network.posts.count == 1)
+        rig.network.holdTickets = false
+        rig.network.ticket = (200, #"{"ticket":"tkt-2","wsUrl":"wss://ws.graine.ai/v1/embed"}"#)
+        rig.scheduler.advance(0.1)
+        #expect(rig.network.posts.count == 2 && rig.network.afresh == 1)
+        #expect(rig.network.posts[0].raw == rig.network.posts[1].raw, "the same request")
+        let socket = try #require(rig.network.socket)
+        #expect(socket.protocols == ["graine.embed.v1", "tkt-2"], "the second's ticket opens the chat")
+        #expect(rig.log.contains("no answer yet: asked once more, on a new connection"))
+        socket.open()
+        #expect(rig.chat.status == .connected)
+        // The first's end, whenever it comes, is nobody's.
+        rig.network.releaseTickets()
+        rig.scheduler.advance(30)
+        #expect(rig.network.sockets.count == 1)
+        #expect(rig.chat.status == .connected)
+    }
+
     @Test func aReplyStreamsIntoOneBubbleAndSettlesOnItsEndMarker() throws {
         let rig = ChatRig()
         let socket = rig.online()
@@ -365,6 +415,93 @@ final class ChatRig {
         #expect(rig.network.socket!.sent.contains(ChatWire.textFrame("are you there?")))
         #expect(rig.chat.transcript.turns.last?.delivery == .sent)
         _ = waited
+    }
+
+    @Test func aChatWhoseLineWentQuietComesBackAndWhatWasSaidSinceGoesAgain() throws {
+        let rig = ChatRig()
+        let first = rig.online()
+        rig.chat.send("Where is my order?")
+        first.frame(["type": "text", "data": "It is due Monday.<end_of_stream>"]) // so that line arrived
+        first.deaf = true
+        rig.scheduler.advance(10)
+        rig.chat.send("And the refund?")
+        rig.scheduler.advance(39.9)
+        #expect(rig.chat.status == .connected, "49.9 s of quiet")
+        rig.scheduler.advance(0.2)
+        #expect(rig.chat.status == .reconnecting(attempt: 1), "a drop, which it comes back from")
+        #expect(rig.chat.transcript.turns.last?.delivery == .sending, "waiting to go again, not shown as sent")
+        #expect(rig.log.contains("the connection closed (nothing arrived for 50 seconds)"))
+        rig.scheduler.advance(1.1)
+        #expect(rig.network.sockets.count == 2)
+        let second = rig.network.socket!
+        second.open()
+        second.frame(["type": "end_of_stream"])
+        #expect(said(second) == ["And the refund?"])
+        #expect(rig.chat.transcript.turns.last?.delivery == .sent)
+        #expect(rig.chat.transcript.turns.filter { $0.text == "And the refund?" }.count == 1, "once on the screen")
+        rig.scheduler.advance(200)
+        #expect(rig.chat.status == .connected, "a connection that answers its pings stays")
+        #expect(rig.network.sockets.count == 2)
+    }
+
+    @Test func anyAnswerSaysThatTheLineArrived() throws {
+        let rig = ChatRig()
+        let first = rig.online()
+        rig.chat.send("hello")
+        rig.scheduler.advance(25) // the ping, and its answer
+        first.deaf = true
+        rig.scheduler.advance(49.9)
+        #expect(rig.chat.status == .connected)
+        rig.scheduler.advance(0.2)
+        #expect(rig.chat.status == .reconnecting(attempt: 1))
+        #expect(rig.chat.transcript.turns.last?.delivery == .sent, "Graine had it")
+        rig.scheduler.advance(1.1)
+        let second = rig.network.socket!
+        second.open()
+        second.frame(["type": "end_of_stream"])
+        #expect(said(second) == [], "it does not go twice")
+    }
+
+    @Test func theQuietOfAPhoneThatHadTheAppAsleepIsNotADropUntilAPingGoesUnanswered() throws {
+        let rig = ChatRig()
+        _ = rig.online()
+        rig.scheduler.asleep(100) // no ping went out, so nothing answered
+        rig.scheduler.advance(30) // the app is back: the late timers run, the ping goes and is answered
+        #expect(rig.chat.status == .connected, "the line was good all along")
+        // Asleep up to just before the check itself, on a line that is gone: the ping it sends first has its own period.
+        let gone = ChatRig()
+        gone.online().deaf = true
+        gone.chat.send("are you there?")
+        gone.scheduler.asleep(49.9)
+        gone.scheduler.advance(24.9)
+        #expect(gone.chat.status == .connected, "asked 24.9 s ago")
+        gone.scheduler.advance(0.2)
+        #expect(gone.chat.status == .reconnecting(attempt: 1))
+        #expect(gone.chat.transcript.turns.last?.delivery == .sending)
+    }
+
+    @Test func whatWasSaidOnADeadConnectionNeverGoesAsAnotherCustomerNorAfterTheChatIsLeft() throws {
+        let rig = ChatRig()
+        rig.online().deaf = true
+        rig.chat.send("private")
+        rig.chat.clearTranscript() // another customer signed in
+        rig.scheduler.advance(51.2)
+        #expect(rig.network.sockets.count == 2)
+        let second = rig.network.socket!
+        second.open()
+        second.frame(["type": "end_of_stream"])
+        #expect(said(second) == [])
+        second.deaf = true
+        rig.chat.send("bye")
+        rig.chat.close()
+        rig.scheduler.advance(200)
+        #expect(rig.chat.status == .idle, "a chat that is over never trips the check")
+        #expect(rig.network.sockets.count == 2)
+    }
+
+    /// The customer's lines that went out on a socket.
+    private func said(_ socket: FakeSocket) -> [String] {
+        socket.sentFrames.filter { $0["type"] as? String == "text" }.compactMap { $0["data"] as? String }
     }
 
     @Test func clearingEmptiesTheScreenAndTheConversationGoesOn() throws {

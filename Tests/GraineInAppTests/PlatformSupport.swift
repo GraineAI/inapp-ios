@@ -28,6 +28,14 @@ final class RoutedNetwork: CallNetwork {
         postWithHeaders(url, body: body) { status, data, _ in completion(status, data) }
     }
 
+    /// How many requests asked for a connection of their own (`AskTwice`).
+    private(set) var afresh = 0
+
+    func postAfresh(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void) {
+        afresh += 1
+        postWithHeaders(url, body: body, completion: completion)
+    }
+
     func postWithHeaders(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void) {
         let raw = String(decoding: body, as: UTF8.self)
         posts.append((url.path, JSON.object(from: body) ?? [:], raw))

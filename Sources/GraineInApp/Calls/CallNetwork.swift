@@ -7,35 +7,66 @@ import Foundation
  *
  * No `Origin` header is sent, as for every in-app call: the agent's Allowed
  * domains must contain `app://`.
+ *
+ * WHICH CONNECTION A REQUEST GOES ON. A URLSession keeps a finished request's
+ * connection for the next one. One that has rested may be dead without the
+ * phone knowing — the network in between let go of it and told nobody — and a
+ * request put on it is sent and never answered, which is not heard of until its
+ * time runs out. (22 December 2026, on Android: a chat opened two minutes after
+ * its app took 33 seconds, three dead connections one after the other. A new one
+ * answered in one. Measured on that network the same day, fifteen seconds' rest
+ * was enough.) So a session is used for `reuse` and then let go of, with what it
+ * kept; and a request that got no answer takes every session made before it along.
  */
 final class URLSessionCallNetwork: CallNetwork {
-    private let session: URLSession
-    /// The agent's settings on a slow network: 15 s without a byte, 30 s in all — what the session always had.
-    private lazy var patient: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 15
-        configuration.timeoutIntervalForResource = 30
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: configuration)
-    }()
-    private var patientMade = false
+    /// How long a session is used again: the requests of one moment — the app opening, a conversation starting —
+    /// share its connections; an older one costs less to make again (a tenth of a second) than to trust.
+    static let reuse: TimeInterval = 10
 
-    init() {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 10
-        configuration.timeoutIntervalForResource = 15
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        session = URLSession(configuration: configuration)
+    /// How long a request may take: a call's or a chat's, or — on a slow network — the agent's settings
+    /// (15 s without a byte, 30 s in all: what the session always had).
+    private enum Patience {
+        case conversation, settings
+        var silence: TimeInterval { self == .settings ? 15 : 10 }
+        var whole: TimeInterval { self == .settings ? 30 : 15 }
+    }
+
+    /// Which connection a request goes on.
+    private enum Line {
+        /// One of a session made a moment ago (`reuse`), else a new one. Every request but the two below.
+        case recent
+        /// Whatever there is, else a new one: what a tapped call asks first — a tap waits for no handshake it need not.
+        case kept
+        /// A new one, always: for a request whose twin got no answer.
+        case new
+    }
+
+    /// One URLSession — so the connections it keeps — since when, and the how-manieth.
+    private struct Made {
+        let session: URLSession
+        let since: Date
+        let number: Int
+    }
+
+    private let lock = NSLock()
+    private var sessions: [Patience: Made] = [:]
+    private var made = 0
+    /// The wall clock: it goes on while the phone sleeps, as a connection's rest does.
+    private let clock: () -> Date
+    /// What the waits of `Patience` are multiplied by, read at each request: a test is impatient with the one it means to lose.
+    private let waits: () -> Double
+
+    init(clock: @escaping () -> Date = { Date() }, waits: @escaping () -> Double = { 1 }) {
+        self.clock = clock
+        self.waits = waits
     }
 
     deinit {
-        session.finishTasksAndInvalidate()
-        if patientMade { patient.finishTasksAndInvalidate() }
+        sessions.values.forEach { $0.session.finishTasksAndInvalidate() }
     }
 
     func postPatiently(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void) {
-        patientMade = true
-        send(url, body: body, timeout: 15, on: patient, completion: completion)
+        send(url, body: body, .settings, on: .recent, completion: completion)
     }
 
     func post(_ url: URL, body: Data, completion: @escaping (Int, Data?) -> Void) {
@@ -43,17 +74,33 @@ final class URLSessionCallNetwork: CallNetwork {
     }
 
     func postWithHeaders(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void) {
-        send(url, body: body, timeout: 10, on: session, completion: completion)
+        send(url, body: body, .conversation, on: .recent, completion: completion)
     }
 
-    private func send(_ url: URL, body: Data, timeout: TimeInterval, on session: URLSession,
+    func postAtTap(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void) {
+        send(url, body: body, .conversation, on: .kept, completion: completion)
+    }
+
+    func postAfresh(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void) {
+        send(url, body: body, .conversation, on: .new, completion: completion)
+    }
+
+    private func send(_ url: URL, body: Data, _ patience: Patience, on line: Line,
                       completion: @escaping (Int, Data?, [String: String]) -> Void) {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: patience.silence * waits())
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
-        session.dataTask(with: request) { data, response, error in
-            if error != nil {
+        lock.lock()
+        defer { lock.unlock() }
+        // Made and started under the lock: a session let go of meanwhile takes no new request (it would raise).
+        let session = self.session(patience, line)
+        let newest = made
+        session.dataTask(with: request) { [weak self] data, response, error in
+            if let error = error {
+                // No answer. (A host that refuses or is not found has said so: it is no reason to doubt the others'.)
+                let why = (error as? URLError)?.code
+                if why == .timedOut || why == .networkConnectionLost { self?.lost(upTo: newest) }
                 completion(0, nil, [:])
                 return
             }
@@ -64,6 +111,39 @@ final class URLSessionCallNetwork: CallNetwork {
             }
             completion(http?.statusCode ?? 0, data, headers)
         }.resume()
+    }
+
+    /// The session for a request on `line`. The one it replaces finishes what is on its way, then goes. Under the lock.
+    private func session(_ patience: Patience, _ line: Line) -> URLSession {
+        let now = clock()
+        let current = sessions[patience]
+        if let current = current {
+            let age = now.timeIntervalSince(current.since)
+            switch line {
+            case .recent where age >= 0 && age < URLSessionCallNetwork.reuse: return current.session
+            case .kept: return current.session
+            default: break
+            }
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = patience.silence * waits()
+        configuration.timeoutIntervalForResource = patience.whole * waits()
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: configuration)
+        made += 1
+        sessions[patience] = Made(session: session, since: now, number: made)
+        current?.session.finishTasksAndInvalidate()
+        return session
+    }
+
+    /// A request got no answer: no session made up to `newest` is used again. One made since — for its twin — is.
+    private func lost(upTo newest: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        for (patience, made) in sessions where made.number <= newest {
+            sessions[patience] = nil
+            made.session.finishTasksAndInvalidate()
+        }
     }
 
     func openSocket(_ url: URL, protocols: [String], events: CallSocketEvents) -> CallSocket {

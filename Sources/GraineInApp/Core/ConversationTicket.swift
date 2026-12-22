@@ -9,6 +9,8 @@ import Foundation
  *            one the app has not given yet (not when answering a ring)
  *   sealed   the body leaves with the app's declaration and, inside
  *            `identity`, the token and pass for exactly that value
+ *   twice    with no answer in 1.5 s the same goes once more, on a connection
+ *            of its own, and the first answer counts (`AskTwice`)
  *   heard    the answer's `verification` is kept (the passes, the public state)
  *   cured    `app_not_verified` / `identity_unverified`: the app proven or the
  *            token refreshed, and the ticket asked once more
@@ -16,13 +18,14 @@ import Foundation
  *            conversation does not open, and never on the direct socket,
  *            which would be refused the same way
  *
- * Anything else that is not a ticket (no gateway here, a network error) goes
- * to the direct socket, as before. Foundation only.
+ * Anything else that is not a ticket is for who asked: a deployment that gives
+ * none (503, no such route) is reached on the direct socket, and a chat with
+ * none for now (`notNow`) tries again. Foundation only.
  */
 enum ConversationTicket {
     enum Outcome {
         case ticket(ticket: String, wsUrl: String)
-        /// No ticket — a 503 "no gateway here", a network error: the direct socket, as before.
+        /// No ticket: a 503 "no gateway here", another answer that carries none, or (0) no answer at all.
         case direct(status: Int)
         /// The agent refused this app or this user, or Graine the server token, the key or the bot check: the conversation does not open.
         case refused(GraineServiceError)
@@ -32,17 +35,40 @@ enum ConversationTicket {
     static let securityCodes: Set<String> = ["app_not_allowed", "app_not_verified", "identity_unverified"]
 
     /**
+     * No ticket for now — no answer at all (0), a busy server (429) or one in
+     * trouble — and why, in the developer's words; nil for one that gives none
+     * (503, no such route), whose conversations open on the direct socket. A
+     * chat's try fails with it and the reconnect ladder asks again: Graine
+     * refuses the direct socket without a ticket's proof, so it was one more
+     * wait for a certain no — and, under load, one more connection for nothing.
+     */
+    static func notNow(_ status: Int) -> String? {
+        switch status {
+        case 0: return "Graine did not answer."
+        case 429: return "Graine is busy right now."
+        case 503: return nil
+        case 500...: return "Graine could not start the chat (HTTP \(status))."
+        default: return nil
+        }
+    }
+
+    /**
      * `fields` is read at each attempt (a retry carries the cured proof).
      * `answering`: the ticket of a ring the customer answered — it never waits
-     * for an identity token the app has not given. `done` once, on any thread.
+     * for an identity token the app has not given. `tapped`: a call's — its
+     * first request takes the connection there is. `again` hears that the ticket
+     * is asked for once more. `done` once, on any thread.
      */
     static func ask(
         url: URL,
         fields: @escaping () -> [(String, WireJSON)],
         security: EmbedProof?,
         answering: Bool = false,
+        tapped: Bool = false,
         tokens: ClientTokens? = nil,
         network: CallNetwork,
+        scheduler: CallScheduler = AskTwice.clock,
+        again: @escaping () -> Void = {},
         done: @escaping (Outcome) -> Void
     ) {
         func attempt(cured: Bool) {
@@ -51,7 +77,7 @@ enum ConversationTicket {
             // Inside the seal, the agent's server token: a new connection waits for a usable one, and a refusal a
             // fresh one can lift goes once more (ClientTokenWire, CLIENT-TOKENS.md §2.2).
             ClientTokenWire.post(tokens, body: body, newConnection: true, send: { json, answer in
-                network.postWithHeaders(url, body: json, completion: answer)
+                AskTwice(network, scheduler, again: again).post(url, body: json, tapped: tapped, completion: answer)
             }) { status, data, headers in
                 let parsed = JSON.object(from: data)
                 security?.heard(status: status, body: parsed, identityValue: EmbedSeal.identityValue(built))

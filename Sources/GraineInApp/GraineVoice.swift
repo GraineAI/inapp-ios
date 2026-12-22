@@ -1542,6 +1542,8 @@ extension GraineVoice {
                 },
                 // The app's declaration and proof, as on every conversation's ticket (APP-IDENTITY.md).
                 security: graine.security,
+                // The customer has tapped Talk, or the page is about to say who is here.
+                tapped: true,
                 // The agent's server token: a new connection waits for a usable one.
                 tokens: graine.clientTokens,
                 network: graine.network

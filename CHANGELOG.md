@@ -1,3 +1,19 @@
+## 0.15.12
+
+- **A chat opened well after your app no longer waits on a dropped connection.** A phone keeps a finished request's
+  connection and puts the next request on it. A network may drop a connection that rests without telling the phone, and
+  a request on it is never answered: a chat could then stay on "Connecting" for ten seconds or more. The SDK now uses a
+  connection again for ten seconds only. When no answer comes within a second and a half, it asks once more on a new
+  connection and takes the first answer.
+- **A call on the voice socket has the same second try.** A WebRTC call already had it. Nothing is added when the user
+  taps: a call's first request goes out as before.
+- **An open chat notices when its connection has gone.** Graine answers the chat every 25 seconds. When nothing at all
+  has arrived for 50 seconds, the chat reconnects by itself, and a message the user sent meanwhile goes again on the new
+  connection.
+- **With `debug: true`, the log says both**: `no answer yet: asked once more, on a new connection`, and
+  `the connection closed` with `nothing arrived for 50 seconds`.
+- Nothing to change in your app. Update `GraineInAppRTC` beside `GraineInApp`, both to 0.15.12.
+
 ## 0.15.11
 
 - **With `debug: true`, the log says what each chat is doing**, in the Xcode console:

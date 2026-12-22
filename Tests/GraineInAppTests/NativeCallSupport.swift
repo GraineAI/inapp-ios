@@ -236,6 +236,9 @@ final class ManualScheduler: CallScheduler {
         return ManualTimer { [weak self] in self?.cancelled.insert(id) }
     }
 
+    /// The phone has the app asleep: the clock goes on, and nothing runs until the next `advance`.
+    func asleep(_ seconds: Double) { now += seconds }
+
     /// Move the clock, firing every timer that falls due on the way, each at its own time.
     func advance(_ seconds: Double) {
         let target = now + seconds
@@ -264,6 +267,8 @@ final class FakeSocket: CallSocket {
     let events: CallSocketEvents
     private(set) var sent: [String] = []
     private(set) var closed = false
+    /// The network let go of the connection: nothing arrives on it any more.
+    var deaf = false
 
     init(url: URL, protocols: [String], events: CallSocketEvents) {
         self.url = url
@@ -273,6 +278,8 @@ final class FakeSocket: CallSocket {
 
     func send(_ text: String) {
         sent.append(text)
+        // As Graine answers every ping.
+        if text == CallWire.pingFrame && !deaf { events.received(#"{"type":"pong"}"#) }
     }
 
     func close() {

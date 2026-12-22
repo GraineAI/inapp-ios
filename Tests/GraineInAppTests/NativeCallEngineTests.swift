@@ -65,6 +65,20 @@ import Testing
         }
     }
 
+    @Test func aTicketNobodyAnswersIsAskedForOnceMore() throws {
+        let rig = EngineRig()
+        rig.network.holdPosts = true
+        rig.engine.start()
+        rig.scheduler.advance(1.4)
+        #expect(rig.network.posts.count == 1)
+        rig.network.holdPosts = false
+        rig.scheduler.advance(0.1)
+        #expect(rig.network.posts.count == 2 && rig.network.posts[0].body == rig.network.posts[1].body)
+        #expect(try #require(rig.network.socket).protocols == ["graine.embed.v1", "tkt-1"], "the second's ticket is the call's")
+        rig.network.releasePosts()
+        #expect(rig.network.sockets.count == 1, "one call, one socket")
+    }
+
     @Test func noScreenAndNoIdentityMeansNoContextFrame() throws {
         let rig = EngineRig()
         let socket = rig.open(clearOpening: false)
@@ -512,7 +526,8 @@ import Testing
         let result = await run(g, "slow", deadlineMs: 150)
         #expect(result.status == .error)
         #expect(result.message == "\"slow\" did not finish in time.")
-        #expect(Date().timeIntervalSince(started) < 2)
+        // Its own deadline, not the one an action has when none is given. (Every test running shares the main queue.)
+        #expect(Date().timeIntervalSince(started) < Double(CallWire.actionAnswerMs) / 1000)
     }
 
     @Test func theNativeDeadlineIsInsideTheRuntimes() {

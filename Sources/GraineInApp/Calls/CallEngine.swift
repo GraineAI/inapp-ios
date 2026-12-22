@@ -74,6 +74,10 @@ protocol CallNetwork: AnyObject {
     func postWithHeaders(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void)
     /// The same, for a request a slow network may take longer over than a call's (the agent's settings: up to 30 s).
     func postPatiently(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void)
+    /// The same, for a call the customer has tapped: on the connection there is, whatever its age.
+    func postAtTap(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void)
+    /// The same, on a connection of its own: the one before it may be dead.
+    func postAfresh(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void)
     func openSocket(_ url: URL, protocols: [String], events: CallSocketEvents) -> CallSocket
 }
 
@@ -83,6 +87,14 @@ extension CallNetwork {
     }
 
     func postPatiently(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void) {
+        postWithHeaders(url, body: body, completion: completion)
+    }
+
+    func postAtTap(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void) {
+        postWithHeaders(url, body: body, completion: completion)
+    }
+
+    func postAfresh(_ url: URL, body: Data, completion: @escaping (Int, Data?, [String: String]) -> Void) {
         postWithHeaders(url, body: body, completion: completion)
     }
 }
@@ -601,8 +613,8 @@ final class CallEngine {
             return
         }
         ticketAskedAt = scheduler.now
-        ConversationTicket.ask(url: url, fields: { fields }, security: setup.security, answering: setup.answering, tokens: setup.tokens,
-                               network: network) { [weak self] outcome in
+        ConversationTicket.ask(url: url, fields: { fields }, security: setup.security, answering: setup.answering, tapped: true,
+                               tokens: setup.tokens, network: network, scheduler: scheduler) { [weak self] outcome in
             self?.scheduler.run { self?.ticketArrived(session: session, outcome: outcome) }
         }
     }
