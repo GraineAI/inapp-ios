@@ -58,8 +58,8 @@ public struct GraineConfig {
      * Log every message across the bridge, both ways, and the engine page's
      * own console, under the subsystem "ai.graine.inapp". Off by default; turn
      * it on in debug builds — "the agent did not speak" is answered in one read
-     * of this log, and unanswerable without it. Variables are logged as keys
-     * only, and screen context as the screen's name only.
+     * of this log, and unanswerable without it. What was said is logged
+     * as its length and an app's data as its field names: never a word or a value.
      */
     public var debug: Bool
     /**

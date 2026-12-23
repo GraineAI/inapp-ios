@@ -167,7 +167,7 @@ public enum GraineProtocol {
         default:
             // The session and the tickets this SDK hands the page (Core/HostAsk.swift): whether they carried anything only.
             if let line = HostAskWire.redactForLog(message) { return line }
-            return String((JSON.string(from: message) ?? "").prefix(300))
+            return DebugLine.fields(message)
         }
     }
 

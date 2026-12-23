@@ -726,7 +726,7 @@ public final class GraineVoice: NSObject, ObservableObject {
             heard(agent: levels.agent, mic: levels.mic)
             return
         }
-        if graine.config.debug { GraineLog.trace("← page \(raw.prefix(600))") }
+        if graine.config.debug { GraineLog.trace("← page \(DebugLine.of(raw))") }
         if let object = JSON.object(from: raw), let face = AvatarWire.readHostMessage(object) {
             faceFromPage(face)
             return
@@ -741,7 +741,7 @@ public final class GraineVoice: NSObject, ObservableObject {
     }
 
     fileprivate func receiveConsole(_ line: String) {
-        if graine.config.debug { GraineLog.trace("page console \(line)") }
+        if graine.config.debug { GraineLog.trace("page console \(DebugLine.console(line))") }
     }
 
     private func handle(_ msg: PageMessage) {
