@@ -1,3 +1,9 @@
+## 0.15.13
+
+- **The same library as 0.15.12, with the new number.** Every Graine library has the same version, and this one changes
+  the times in Kotlin Multiplatform. Nothing in `GraineInApp` or `GraineInAppRTC` changed, and there is nothing to change
+  in your app. Update both together.
+
 ## 0.15.12
 
 - **A chat opened well after your app no longer waits on a dropped connection.** A phone keeps a finished request's
