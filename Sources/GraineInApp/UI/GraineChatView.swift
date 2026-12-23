@@ -116,6 +116,9 @@ struct GraineChatScreen: View {
             )
         }
         .background(Color.graineHex(t.colors.background).ignoresSafeArea())
+        // The SDK's own chat: a touch here is never the person taking over from the guide, and the guide looks past it
+        // to the screen it covers (the app folds it away on `GraineGuide.onStepAside`).
+        .background(GraineGuideOwnRegion())
         .onAppear {
             graine.tapCapture.attach(to: GraineVoice.keyWindow())
             // Connected while on screen — without asking a mounted bar to draw the chat a second time.

@@ -30,6 +30,8 @@ enum VoiceBar {
     static let rise = 8.0
     /// The caption (or the chat window) sits this far above the bar.
     static let stackGap = 8.0
+    /// The status while the guide in the app has folded the chat away (contract page-guide/1 §10.4).
+    static let guideAsideWords = "Tap to show the chat"
 
     /// The line being said, above the bar.
     enum Caption {

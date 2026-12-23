@@ -127,6 +127,8 @@ struct GraineLauncherHost: View {
             }
         }
         .buttonStyle(GraineLauncherPress(animation: animation))
+        // The SDK's own: a touch here is never the person taking over from the guide, and its first flight starts here.
+        .background(GraineGuideOwnRegion())
         .animation(animation, value: live)
         .accessibilityLabel(live ? "End call" : name)
         .onAppear {

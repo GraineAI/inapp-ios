@@ -136,6 +136,13 @@ public struct GraineConfig {
     public var tokenProvider: (@Sendable () async throws -> String?)?
     /// The Objective-C facade's provider — a block that answers through `done` — in place of `tokenProvider`.
     var tokenFetch: ClientTokens.Fetch?
+    /**
+     * The page guide in this app (contract page-guide/1 §10): on, the default, the guide works here once the
+     * dashboard turns it on for apps (Embed & Widgets → Page guide → In your apps) — it sees what you mark
+     * (`graineTarget`, `GraineGuide.mark`) and acts only as the dashboard and your veto allow. Off, this build
+     * never offers it, whatever the dashboard says. New in 0.16.0.
+     */
+    public var pageGuide: Bool
 
     public init(
         baseUrl: String,
@@ -152,7 +159,8 @@ public struct GraineConfig {
         chatSize: GraineChatSize? = nil,
         chatCloseDelaySeconds: Int = 15,
         debugTokenMode: GraineDebugTokenMode = .automatic,
-        tokenProvider: (@Sendable () async throws -> String?)? = nil
+        tokenProvider: (@Sendable () async throws -> String?)? = nil,
+        pageGuide: Bool = true
     ) {
         self.baseUrl = baseUrl
         self.publishableKey = publishableKey
@@ -169,6 +177,7 @@ public struct GraineConfig {
         self.chatCloseDelaySeconds = ChatWire.closeDelay(chatCloseDelaySeconds)
         self.debugTokenMode = debugTokenMode
         self.tokenProvider = tokenProvider
+        self.pageGuide = pageGuide
     }
 
     /// How the token manager asks for tokens: the facade's block, else `tokenProvider`; nil for neither.
@@ -422,6 +431,9 @@ public final class GraineInApp: ObservableObject {
         return GraineChat(graine: self, network: network, scheduler: chatScheduler)
     }
 
+    /// The chat, only when it was made: what reads it in passing (the guide stepping it aside) never makes one.
+    var chatIfMade: GraineChat? { chatMade ? chat : nil }
+
     /// Who the customer is for memory, and their memory choice (contract §1.2).
     let identity: IdentityState
     private let installIds: InstallIdStore
@@ -495,6 +507,17 @@ public final class GraineInApp: ObservableObject {
     private(set) var closedComponentFrame: [String: Any]?
     private var voiceLive = false
     private var chatLive = false
+    /// The guide in this app (contract page-guide/1 §10), while the dashboard has it on for apps and the app did not
+    /// switch it off (`GraineConfig.pageGuide`): its settings, and the runner its actions go through. Main thread.
+    private(set) var guideSettings: AppGuideSettings?
+    private var guideRunner: AppGuideRunner?
+    private var guideUnregisters: [() -> Void] = []
+    private var guideStopWatching: (() -> Void)?
+    /// The guide's action names, and the screen as it last saw it — for a frame built off the main thread. Under stateLock.
+    private var guideNames: [String] = []
+    private var guidePage: [String: Any]?
+    /// Tests only: the screen the guide runs on (in an app, the UIKit stage above its window).
+    var guideScreenMaker: ((GraineInApp, AppGuideSettings) -> AppGuideScreen?)?
     #if os(iOS)
     /// The component views the app mounted itself: the bar's own steps aside for them.
     lazy var componentHosts = GraineComponentHosts()
@@ -573,6 +596,7 @@ public final class GraineInApp: ObservableObject {
 
     deinit {
         for token in lifecycleTokens { NotificationCenter.default.removeObserver(token) }
+        guideStopWatching?()
     }
 
     // MARK: - The agents
@@ -1529,11 +1553,13 @@ public final class GraineInApp: ObservableObject {
 
     /// The current frame (`context`, `availableActions`, `seq`), for a transport that has just come up.
     func currentContextFrame() -> [String: Any]? {
+        let page = guidePageNow()
         stateLock.lock()
         let screen = self.screen
         let since = screenSinceMs
         let events = recentEvents
         let registered = actionOrder
+        let guide = guideNames
         stateLock.unlock()
         guard var frame = ContextFrame.build(
             screen: screen,
@@ -1542,7 +1568,9 @@ public final class GraineInApp: ObservableObject {
             identity: variables.identitySnapshot(),
             appVersion: config.appVersion,
             recentEvents: events,
-            registeredActions: registered
+            registeredActions: registered,
+            page: page,
+            guideActions: guide
         ) else { return nil }
         stateLock.lock()
         contextSeq += 1
@@ -1634,6 +1662,7 @@ public final class GraineInApp: ObservableObject {
         voiceLive = live
         friction.onCall(live: voiceLive || chatLive, now: GraineInApp.uptimeMs())
         armStall()
+        guideConversationChanged()
     }
 
     /// The chat opened or closed: a conversation, for friction, as a call is. Main thread.
@@ -1641,6 +1670,90 @@ public final class GraineInApp: ObservableObject {
         chatLive = live
         friction.onCall(live: voiceLive || chatLive, now: GraineInApp.uptimeMs())
         armStall()
+        guideConversationChanged()
+    }
+
+    // MARK: - The guide in this app (contract page-guide/1 §10)
+
+    /// A conversation is open with this agent — voice or chat: the guide's buddy rides an iPad's pointer. Main thread.
+    var guideConversationOpen: Bool { voiceLive || chatLive }
+
+    /// The screen the app set (`setScreen`): the guide's veto hears it.
+    var screenName: String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return screen?.screen
+    }
+
+    /**
+     * The dashboard's switch for apps, applied (session field `appGuide`): while it is on — and the app did not turn the
+     * guide off — the guide's actions are registered as any action is, and the marked screen goes beside the screen the
+     * app set; off, all of it goes. Main thread.
+     */
+    func applyGuide(_ session: GraineSessionConfig?) {
+        let settings = config.pageGuide ? session?.appGuide : nil
+        if settings == guideSettings { return }
+        stopGuide()
+        guard let settings = settings, let screen = makeGuideScreen(settings) else { return }
+        let runner = AppGuideRunner(screen: screen, allow: settings.allow)
+        guideSettings = settings
+        guideRunner = runner
+        let names = AppGuide.actionsFor(settings.allow)
+        stateLock.lock()
+        guideNames = names
+        stateLock.unlock()
+        // The runner goes with the registrations: an action already running when the guide is switched off still answers.
+        guideUnregisters = names.map { name in register(name) { args, done in runner.run(name, args, done: done) } }
+        guideStopWatching = screen.guideWatch { [weak self] in self?.scheduleContext() }
+    }
+
+    private func stopGuide() {
+        guideStopWatching?()
+        guideStopWatching = nil
+        let unregisters = guideUnregisters
+        guideUnregisters = []
+        for unregister in unregisters { unregister() }
+        guideRunner = nil
+        guideSettings = nil
+        stateLock.lock()
+        guideNames = []
+        guidePage = nil
+        stateLock.unlock()
+    }
+
+    private func makeGuideScreen(_ settings: AppGuideSettings) -> AppGuideScreen? {
+        if let make = guideScreenMaker { return make(self, settings) }
+        #if os(iOS)
+        return GraineGuideScreen(graine: self, settings: settings)
+        #else
+        return nil
+        #endif
+    }
+
+    /**
+     * The marked screen as the agent sees it (§10.3), or nil with nothing marked: read now on the main thread, and kept
+     * for a frame a call's socket builds on its own queue as it opens.
+     */
+    private func guidePageNow() -> [String: Any]? {
+        guard Thread.isMainThread else {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return guidePage
+        }
+        guard let runner = guideRunner else { return nil }
+        let snapshot = runner.snapshot()
+        let page: [String: Any]? = snapshot.elements.isEmpty && (snapshot.omitted ?? 0) == 0 ? nil : snapshot.json
+        stateLock.lock()
+        guidePage = page
+        stateLock.unlock()
+        return page
+    }
+
+    /// The buddy joins a conversation that opened beside an iPad's pointer, and leaves one that closed. Main thread.
+    private func guideConversationChanged() {
+        #if os(iOS)
+        if guideRunner != nil { GraineGuideStage.shared.follow() }
+        #endif
     }
 
     private func armStall() {
@@ -2016,6 +2129,8 @@ public final class GraineInApp: ObservableObject {
             // The dashboard's friction rules, under the app's own.
             friction.configure(Friction.resolve([session.friction, appFriction?.json]))
             armStall()
+            // The guide's actions are registered before anyone hears the session — and before the declared ones are checked.
+            applyGuide(session)
             notifyListeners { $0.onSessionReady(session) }
             // The first tap's credential, prepared now that who the customer is can be read (warmCalls).
             warmCalls()

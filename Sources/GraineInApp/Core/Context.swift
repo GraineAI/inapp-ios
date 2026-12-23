@@ -162,9 +162,11 @@ enum ContextFrame {
         identity: [String: String],
         appVersion: String?,
         recentEvents: [[String: Any]],
-        registeredActions: [String]
+        registeredActions: [String],
+        page: [String: Any]? = nil,
+        guideActions: [String] = []
     ) -> [String: Any]? {
-        if screen == nil && identity.isEmpty && recentEvents.isEmpty { return nil }
+        if screen == nil && identity.isEmpty && recentEvents.isEmpty && page == nil { return nil }
         var ctx: [String: Any] = [:]
         if let s = screen {
             ctx["screen"] = s.screen
@@ -196,9 +198,11 @@ enum ContextFrame {
         if !identity.isEmpty { ctx["user"] = identity }
         if let version = appVersion { ctx["app_version"] = version }
         if !recentEvents.isEmpty { ctx["recent_events"] = recentEvents }
+        // The page guide (contract page-guide/1 §10.3): what the app marked on this screen, beside it — masked with it.
+        if let page = page { ctx["page"] = page }
 
         var frame: [String: Any] = ["context": GraineMasking.deep(ctx)]
-        if let actions = availableActions(stated: screen?.availableActions, registered: registeredActions) {
+        if let actions = availableActions(stated: screen?.availableActions, registered: registeredActions, guide: guideActions) {
             frame["availableActions"] = actions
         }
         return frame
@@ -220,10 +224,12 @@ enum ContextFrame {
      *   - and when nothing is registered and nothing was stated, the key is
      *     left out, so a momentarily empty registry never disarms the agent.
      */
-    static func availableActions(stated: [String]?, registered: [String]) -> [String]? {
+    static func availableActions(stated: [String]?, registered: [String], guide: [String] = []) -> [String]? {
         if let stated = stated {
             let usable = Set(registered)
-            return stated.filter { usable.contains($0) }
+            let named = stated.filter { usable.contains($0) }
+            // The guide's own actions are the dashboard's and the marks' to limit, not the screen's list: kept beside it.
+            return named + guide.filter { usable.contains($0) && !named.contains($0) }
         }
         return registered.isEmpty ? nil : registered
     }

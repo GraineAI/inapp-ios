@@ -41,6 +41,8 @@ public struct GraineSessionConfig {
     public let calls: GraineHostedCallsSettings?
     /// What the agent checks of the app and the user (APP-IDENTITY.md §2.1): nothing, from an older server.
     let security: SessionSecurity
+    /// The page guide in apps (contract page-guide/1 §10): its name, colour and what it may do. Nil while it is off.
+    let appGuide: AppGuideSettings?
     /// The parts of the answer a cold start draws from before the network does (SessionCache).
     let cacheable: [String: Any]
     /**
@@ -78,6 +80,7 @@ public struct GraineSessionConfig {
         self.memoryEnabled = memoryEnabled
         self.calls = calls
         self.security = .none
+        self.appGuide = nil
         self.cacheable = [:]
         self.served = [:]
     }
@@ -96,6 +99,7 @@ public struct GraineSessionConfig {
         self.memoryEnabled = (JSON.unwrap(data["memory"]) as? [String: Any]).flatMap { JSON.unwrap($0["enabled"]) }.flatMap { JSON.bool($0) }
         self.calls = GraineHostedCallsSettings.parse(data["calls"])
         self.security = SessionSecurity.parse(data["security"])
+        self.appGuide = AppGuideSettings.parse(data["appGuide"])
         var keep: [String: Any] = [:]
         for key in SessionCache.keys {
             if let value = JSON.unwrap(data[key]), !(value is NSNull) { keep[key] = value }
@@ -232,5 +236,29 @@ extension String {
             hash = hash &* 0x0000_0100_0000_01B3
         }
         return Int(truncatingIfNeeded: hash & 0x7FFF_FFFF_FFFF_FFFF)
+    }
+}
+
+/**
+ * THE GUIDE IN AN APP, AS THE SESSION SAYS (contract page-guide/1 §10.1): sent with the agent's settings only to an app,
+ * only while the dashboard's "In your apps" is on. Never kept on the device: the guide works only beside a live
+ * conversation, which always follows a fresh session.
+ */
+struct AppGuideSettings: Equatable {
+    /// On its label, and in what the person hears.
+    var name: String
+    /// "#RRGGBB", or "" for the app's accent.
+    var color: String
+    /// Tap (click), type (fill), choose (select), open screens (navigate).
+    var allow: AppGuide.Allow
+
+    /// Leniently: nil for anything that is not version 1's object.
+    static func parse(_ raw: Any?) -> AppGuideSettings? {
+        guard let o = JSON.unwrap(raw) as? [String: Any] else { return nil }
+        guard let version = JSON.unwrap(o["version"]).flatMap({ JSON.number($0) }), version.intValue == AppGuide.version else { return nil }
+        let name = AppGuide.cut(AppGuide.oneLine(JSON.string(o["name"])), 24)
+        let color = JSON.string(o["color"])
+        let hex = color.count == 7 && color.hasPrefix("#") && color.dropFirst().allSatisfy(\.isHexDigit)
+        return AppGuideSettings(name: name.isEmpty ? "Guide" : name, color: hex ? color : "", allow: AppGuide.Allow(json: o["allow"]))
     }
 }

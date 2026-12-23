@@ -735,6 +735,24 @@ public final class GraineObjC: NSObject {
         ), name: name)
     }
 
+    /**
+     * The same, saying whether the page guide may work in this build: `false`
+     * keeps it off whatever the dashboard says (nothing is offered, sent or
+     * drawn); `true` is what every other selector does. Never nil. New in 0.16.0.
+     */
+    @objc(configureWithBaseUrl:publishableKey:appVersion:debug:endOnBackground:captureTaps:transport:variablesJSON:name:chatSize:chatCloseDelaySeconds:tokenProvider:pageGuide:)
+    public static func configure(
+        baseUrl: String, publishableKey: String, appVersion: String?, debug: Bool, endOnBackground: Bool,
+        captureTaps: Bool, transport: String?, variablesJSON: String?, name: String, chatSize: String?, chatCloseDelaySeconds: Int,
+        tokenProvider: ((@escaping (String?) -> Void) -> Void)?, pageGuide: Bool
+    ) -> GraineObjC? {
+        configure(config(
+            baseUrl: baseUrl, publishableKey: publishableKey, appVersion: appVersion, debug: debug,
+            endOnBackground: endOnBackground, captureTaps: captureTaps, transport: transport, variablesJSON: variablesJSON,
+            chatSize: chatSize, chatCloseDelaySeconds: chatCloseDelaySeconds, tokenProvider: tokenProvider, pageGuide: pageGuide
+        ), name: name)
+    }
+
     static func configure(_ config: GraineConfig, name: String = GraineAgentRegistry.defaultName) -> GraineObjC {
         facade(for: GraineInApp.configure(config, name: agentName(name)))
     }
@@ -742,7 +760,8 @@ public final class GraineObjC: NSObject {
     static func config(
         baseUrl: String, publishableKey: String, appVersion: String?, debug: Bool, endOnBackground: Bool,
         captureTaps: Bool, transport: String?, variablesJSON: String?, chatSize: String? = nil,
-        chatCloseDelaySeconds: Int = ChatWire.closeDelaySeconds, tokenProvider: ((@escaping (String?) -> Void) -> Void)? = nil
+        chatCloseDelaySeconds: Int = ChatWire.closeDelaySeconds, tokenProvider: ((@escaping (String?) -> Void) -> Void)? = nil,
+        pageGuide: Bool = true
     ) -> GraineConfig {
         var made = GraineConfig(
             baseUrl: baseUrl,
@@ -758,6 +777,7 @@ public final class GraineObjC: NSObject {
         )
         // The block answers through `done`, straight to the token manager: the first answer counts, a late one is ignored.
         made.tokenFetch = ObjCBridge.tokenFetch(tokenProvider)
+        made.pageGuide = pageGuide
         return made
     }
 

@@ -259,20 +259,24 @@ struct GraineAgentBarContainer<Accessory: View>: View {
             // The bar measures the keyboard itself; SwiftUI must not also move it.
             .ignoresSafeArea(.keyboard, edges: .bottom)
             // A bigger chat window — a sheet, an iPad's panel, the screen — over the app (GraineChatSizes.swift).
-            if let t = tokens, let shown = presentation, shown != .window {
+            // Folded away while the guide shows the person something on a phone (`chat.guideAside`).
+            if let t = tokens, let shown = presentation, shown != .window, !chat.guideAside {
                 GraineBigChat(presentation: shown, tokens: t, keyboard: keyboardOverWindow, onClose: closeChat) {
                     bigChatWindow(t, shown)
                 }
+                // The SDK's own: a touch here is never the person taking over from the guide.
+                .background(GraineGuideOwnRegion())
                 .transition(shown == .panel ? .graineRise : .move(edge: .bottom))
             }
         }
         .animation(tokens?.motion.animation(reduceMotion: reduceMotion), value: presentation)
+        .animation(tokens?.motion.animation(reduceMotion: reduceMotion), value: chat.guideAside)
         .onAppear {
             if config.autoAttach && !voice.isAttached { voice.attach() }
             // While a bar is on screen, a page still loading is the customer's wait (GraineVoice.slowConnect).
             voice.viewerAppeared()
             graine.tapCapture.attach(to: GraineVoice.keyWindow())
-            if showsChat { showChat(true) }
+            if showsChat && !chat.guideAside { showChat(true) }
         }
         .onDisappear {
             voice.viewerDisappeared()
@@ -285,8 +289,13 @@ struct GraineAgentBarContainer<Accessory: View>: View {
         // The chat's connection follows the surface: up while the customer is in it. Moving to the call ends it at once
         // (one conversation at a time), and moving back keeps the size an open asked for.
         .onChange(of: showsChat) { inChat in
-            showChat(inChat)
+            showChat(inChat && !chat.guideAside)
             if !inChat { chat.closeConnection() }
+        }
+        // The guide folded the chat away, or the person brought it back: it is off the screen meanwhile, and the
+        // conversation is kept (GraineChat.guideStepAside).
+        .onChange(of: chat.guideAside) { aside in
+            showChat(showsChat && !aside)
         }
         // The app opened the chat (`chat.open(size:)`): the bar moves to it, where the agent offers one.
         .onReceive(chat.$appOpens.dropFirst()) { _ in
@@ -313,7 +322,7 @@ struct GraineAgentBarContainer<Accessory: View>: View {
 
     /// A bigger window is showing the chat: it carries the agent's components itself.
     private var bigChatShown: Bool {
-        if let shown = presentation { return shown != .window }
+        if let shown = presentation { return shown != .window && !chat.guideAside }
         return false
     }
 
@@ -351,6 +360,7 @@ struct GraineAgentBarContainer<Accessory: View>: View {
     private func showChat(_ on: Bool) {
         guard on != chatOnScreen else { return }
         chatOnScreen = on
+        chat.barShows(on)
         chat.shown(on)
     }
 
@@ -465,6 +475,8 @@ struct GraineAgentBarContainer<Accessory: View>: View {
         .onPreferenceChange(GraineBarHeightKey.self) { height in
             unitHeight = height
         }
+        // The SDK's own: a touch here is never the person taking over from the guide, and its first flight starts here.
+        .background(GraineGuideOwnRegion())
     }
 
     // MARK: - What the bar is drawn from
@@ -551,8 +563,9 @@ struct GraineAgentBarContainer<Accessory: View>: View {
     @ViewBuilder
     private func above(_ t: GraineThemeTokens) -> some View {
         if showsChat {
-            // The compact window; a bigger one is drawn over the app instead (`bigChatWindow`).
-            if presentation == .window {
+            // The compact window; a bigger one is drawn over the app instead (`bigChatWindow`). Folded away while the
+            // guide shows the person something on a phone.
+            if presentation == .window && !chat.guideAside {
             GraineChatWindow(
                 tokens: t, type: type(t), accent: accent(t), onAccent: onAccent(t),
                 heading: displayName, logoUrl: dash.logoUrl, logoPlate: dash.logoPlate,
@@ -606,6 +619,11 @@ struct GraineAgentBarContainer<Accessory: View>: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
+                // The guide folded the chat away: one tap brings it back.
+                if chat.guideAside {
+                    chat.guideBringBack()
+                    return
+                }
                 // "tap to retry": a page that never loaded reloads; a call nothing could carry is placed again.
                 if voice.connectivity == .failed {
                     voice.retry()
@@ -616,7 +634,7 @@ struct GraineAgentBarContainer<Accessory: View>: View {
             }
             .gesture(drag(placement: placement, resting: resting), including: config.draggable ? .all : .subviews)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(displayName), \(spoken)")
+            .accessibilityLabel("\(displayName), \(chat.guideAside ? VoiceBar.guideAsideWords : spoken)")
             if canSwitch {
                 switchButton(t)
             }
@@ -699,7 +717,7 @@ struct GraineAgentBarContainer<Accessory: View>: View {
                         durationMs: t.motion.effectiveDurationMs(reduceMotion: GraineThemeTokens.Motion.reduced(reduceMotion))
                     )
                 }
-                Text(status.text)
+                Text(chat.guideAside ? VoiceBar.guideAsideWords : status.text)
                     .font(type(t).body(t.font.scale.caption, t.font.weights.body))
                     .tracking(type(t).bodyTracking(t.font.scale.caption))
                     .foregroundColor(.graineHex(t.colors.textMuted))

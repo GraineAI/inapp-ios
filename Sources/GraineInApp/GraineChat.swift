@@ -227,6 +227,19 @@ public final class GraineChat: ObservableObject {
     /// The SDK's chat windows on screen now (the bar's, `GraineChatView`).
     private var windows = 0
 
+    /**
+     * The guide in the app folded the bar's chat away to show the person something on a phone (contract page-guide/1
+     * §10.4): the bar keeps the conversation, says so, and one tap on it brings the chat back. Main thread.
+     */
+    @Published private(set) var guideAside = false
+    /// The person brought the chat back while the guide was still on the same answer: it stays until they say something new.
+    private var guideHeld = false
+    /// The bar shows the chat now — the only chat the guide folds away (one in the app's own screen hears
+    /// `GraineGuide.onStepAside` instead).
+    private var barShowing = false
+    /// How long the conversation is kept after the guide's last action while the chat is folded away.
+    static let guideKeepSeconds = 30.0
+
     static let holdBackground = "background"
     static let holdNativeCall = "native-call"
 
@@ -274,6 +287,7 @@ public final class GraineChat: ObservableObject {
         graine.onMain {
             self.openedSize = size
             self.appOpens += 1
+            self.guideAside = false
             // The app shows the chat (its own UI, or the bar it moves): it stays until the app closes it.
             self.connection.shown(true)
             self.connectOpen()
@@ -300,6 +314,8 @@ public final class GraineChat: ObservableObject {
     /// Hang up for the SDK's own views — the bar moving to the call — keeping the open's size for its way back.
     func closeConnection() {
         isOpen = false
+        guideAside = false
+        guideHeld = false
         connection.close()
     }
 
@@ -310,6 +326,42 @@ public final class GraineChat: ObservableObject {
             self.isOpen = false
             self.connection.close("closed: another agent's chat, or a voice call, started; one conversation runs at a time")
         }
+    }
+
+    // MARK: - The guide in the app (contract page-guide/1 §10.4)
+
+    /// The bar says whether it shows the chat now. Main thread.
+    func barShows(_ on: Bool) {
+        barShowing = on
+    }
+
+    /// A chat the app shows itself is up — open, and not on the bar — so the guide asks the app to step it aside
+    /// (`GraineGuide.onStepAside`). Main thread.
+    var guideAppChatUp: Bool { isOpen && !barShowing }
+
+    /// The conversation stays connected until 30 seconds after the guide's last action, whatever the close delay. Main thread.
+    func guideKeep() {
+        connection.keep(for: GraineChat.guideKeepSeconds)
+    }
+
+    /**
+     * The guide is about to show the person something on a phone: the bar's chat folds away — unless the person
+     * brought it back during this answer — and the conversation is kept 30 seconds past the guide's last action.
+     * Main thread.
+     */
+    func guideStepAside() {
+        if !guideAside {
+            guard barShowing, !guideHeld else { return }
+            guideAside = true
+        }
+        connection.keep(for: GraineChat.guideKeepSeconds)
+    }
+
+    /// One tap on the bar brings the chat back; it stays until the person says something new. Main thread.
+    func guideBringBack() {
+        guard guideAside else { return }
+        guideAside = false
+        guideHeld = true
     }
 
     /**
@@ -344,6 +396,8 @@ public final class GraineChat: ObservableObject {
     public func send(_ text: String) {
         graine.onMain {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            // Something new from the person: the guide's next answer may fold the chat away again.
+            self.guideHeld = false
             if !self.isOpen {
                 self.graine.takeConversation(for: .chat)
                 self.isOpen = true

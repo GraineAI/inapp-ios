@@ -184,6 +184,9 @@ final class ChatConnection {
     /// How long a chat no window shows is kept, in seconds: 0 (it closes as the last window leaves) to 300.
     private var closeDelay: Double
     private var idleTimer: CallTimer?
+    /// Kept at least until this moment, whatever the close delay: the guide folded the chat away to show the person
+    /// something (contract page-guide/1 §10.4) — the scheduler's clock.
+    private var keptUntil = 0.0
     /// Who the connection up (or being made) was asked for: the identity value its ticket was asked with (nil: nobody).
     private var owner: String?
     /// A ticket was asked for at least once, so `owner` says whose the connection is.
@@ -251,6 +254,17 @@ final class ChatConnection {
     }
 
     /**
+     * Kept for `seconds` from now even unseen, past the close delay: the guide in the app showed the person something
+     * with the chat folded away (contract page-guide/1 §10.4). Only ever lengthens what is kept.
+     */
+    func keep(for seconds: Double) {
+        scheduler.run { [self] in
+            keptUntil = max(keptUntil, scheduler.now + seconds)
+            if unseen && wanted { watchIdle() }
+        }
+    }
+
+    /**
      * The close delay, in seconds (clamped to 0–300). A close already waiting
      * waits again with it: from the same moments, the new length — at once
      * when that is already past.
@@ -285,7 +299,7 @@ final class ChatConnection {
             guard holds.remove(reason) != nil, holds.isEmpty else { return }
             if wanted && phase == .idle {
                 // Held past its close delay with no window showing it (the app away a while): let go, not dialled again.
-                if unseen && scheduler.now - max(unseenSince, lastActivity) >= closeDelay {
+                if unseen && scheduler.now - max(unseenSince, lastActivity) >= closeDelay && scheduler.now >= keptUntil {
                     letGo()
                     return
                 }
@@ -803,7 +817,7 @@ final class ChatConnection {
         idleTimer?.cancel()
         idleTimer = nil
         guard unseen, wanted else { return }
-        let left = max(unseenSince, lastActivity) + closeDelay - scheduler.now
+        let left = max(max(unseenSince, lastActivity) + closeDelay, keptUntil) - scheduler.now
         // Within a millisecond is over: what a clock rounds away must not wait again, and again.
         guard left > 0.001 else {
             letGo()

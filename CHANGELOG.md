@@ -1,3 +1,29 @@
+## 0.16.0
+
+- **The page guide works in your app.** Turn on **In your apps** under **Embed & Widgets → Page guide**, and the agent
+  shows people around your screens, as it does on your website: a ring closes in on the control it means, a small tag
+  beside it says what it is doing ("Ava · Tapping Continue"), and where you allow it, it taps, types and chooses for them
+  while they watch. There is no cursor on a phone. A touch of the person's own stops it at once, and it does nothing while
+  your app is out of sight.
+- **It can highlight a control with a few words beside it**, such as "Best for small teams". Ring and note follow the
+  control as the screen scrolls, and the note keeps clear of the voice bar and the keyboard.
+- **It scrolls for them**: to a control that is out of view, and the screen's main list up, down, to the top or to the
+  bottom when they ask. A list you draw yourself moves through the marks in it, with `GraineGuideTarget`'s `scrollBy`.
+- **It sees only what you mark**: `.graineTarget(…)` in SwiftUI, `GraineGuide.mark(…)` for UIKit views, and
+  `GraineGuide.register(…)` for anything you draw yourself. `.graineGuidePrivate()` and `UIView.graineGuidePrivate`
+  keep a part of a screen from it. It acts only through your own code: a mark's tap action, a field's own editing, your
+  bindings. It never reads or types into a secure field, a card field, or one named like a password, a one-time code
+  or a PIN such as a UPI PIN.
+- **Your app decides.** `GraineGuide.beforeAction` is asked before every action, and only `true` lets it go.
+  `GraineGuide.onNavigate` opens your screens; without it, the guide opens none.
+- **On an iPhone, the chat folds back to the bar** while the guide shows something on the screen. The conversation is
+  kept, the bar says "Tap to show the chat", and one tap brings it back. A chat your app shows itself gets
+  `GraineGuide.onStepAside`.
+- **On an iPad with a trackpad or mouse, the guide has an arrow of its own**, which rides beside the person's pointer and
+  flies to what it shows. With Reduce Motion the ring and its tag are there at once. VoiceOver says what it shows.
+- Nothing changes until you turn it on in the dashboard; `GraineConfig(pageGuide: false)` keeps it off in a build. From
+  Objective-C: `GraineObjCGuide`. Update `GraineInAppRTC` beside `GraineInApp`, both to 0.16.0.
+
 ## 0.15.13
 
 - **The same library as 0.15.12, with the new number.** Every Graine library has the same version, and this one changes
