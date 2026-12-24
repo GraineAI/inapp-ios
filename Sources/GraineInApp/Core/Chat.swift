@@ -363,7 +363,7 @@ enum ChatHistory {
  * a connection whose server could not continue the conversation sends no
  * history, and its agent greets again. Instead of a second welcome stacked
  * under the first, the earlier lines either give way (an opening nobody
- * answered) or are closed by a "Disconnected · new conversation" marker —
+ * answered) or are closed by a "New conversation" marker —
  * kept here as the ids of the turns a marker is drawn before, never as turns.
  */
 struct ChatTranscript: Equatable {
@@ -373,7 +373,7 @@ struct ChatTranscript: Equatable {
     private var nextId = 1
     /// The ids that were settled when the connection last opened — what a history replaces. Nil before any open.
     private var settledAtOpen: Set<String>?
-    /// The turns a "Disconnected · new conversation" row is drawn before: the window's own rows, not turns.
+    /// The turns a "New conversation" row is drawn before: the window's own rows, not turns.
     private(set) var marks: Set<String> = []
     /// A marker owed to the next turn: the new conversation began before anything was said in it.
     private var markNext = false

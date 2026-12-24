@@ -124,7 +124,7 @@ public final class GraineChat: ObservableObject {
     @Published public private(set) var error: GraineServiceError?
 
     /**
-     * The ids of the turns a "Disconnected · new conversation" row goes before,
+     * The ids of the turns a "New conversation" row goes before,
      * in the order of `turns` — Graine began a new conversation under earlier
      * lines; empty when none. The window's own rows, never turns and never
      * sent: `GraineChatRows.build(_:newConversationBefore:)` places them.

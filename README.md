@@ -15,7 +15,7 @@ In Xcode: **File → Add Package Dependencies…**, enter
 your app target. In a `Package.swift`:
 
 ```swift
-.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.16.1")
+.package(url: "https://github.com/GraineAI/inapp-ios", from: "0.16.2")
 ```
 
 Integration guide: https://www.graine.ai/docs/in-app/ios
@@ -450,7 +450,7 @@ the agent remembers about the customer stays. `forgetMemory()` clears the chat
 on screen too. Anonymous customers, and those with memory off, start fresh
 every time; each agent in your app keeps its own conversation. When a
 reconnect starts a new conversation under earlier lines, the chat window says
-"Disconnected · new conversation" rather than greeting a second time (a
+"New conversation" rather than greeting a second time (a
 welcome nobody answered is replaced instead). The marker is the window's own
 row, never one of `chat.turns`: a chat of your own reads it from
 `chat.newConversationBefore` (or builds its rows with
@@ -697,7 +697,7 @@ canceller runs on the call. It is its own package, so an app that does not add
 it never downloads it, and `GraineInApp` keeps no dependencies:
 
 ```swift
-.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.16.1")
+.package(url: "https://github.com/GraineAI/inapp-ios-rtc", from: "0.16.2")
 ```
 
 In Xcode, add `https://github.com/GraineAI/inapp-ios-rtc` and its
@@ -706,8 +706,8 @@ both lines name the repository and the tag, because the CocoaPods registry takes
 no new versions:
 
 ```ruby
-pod 'GraineInApp', :git => 'https://github.com/GraineAI/inapp-ios.git', :tag => '0.16.1'
-pod 'GraineInAppRTC', :git => 'https://github.com/GraineAI/inapp-ios-rtc.git', :tag => '0.16.1'
+pod 'GraineInApp', :git => 'https://github.com/GraineAI/inapp-ios.git', :tag => '0.16.2'
+pod 'GraineInAppRTC', :git => 'https://github.com/GraineAI/inapp-ios-rtc.git', :tag => '0.16.2'
 ```
 
 **One `Info.plist` entry, and nothing else**: `NSCameraUsageDescription`. WebRTC

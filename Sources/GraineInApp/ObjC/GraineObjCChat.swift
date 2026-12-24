@@ -191,7 +191,7 @@ public final class GraineObjCChat: NSObject {
     @objc public var error: NSError? { objcOnMainSync { self.graine.chat.error.map { ObjCBridge.nsError($0) } } }
 
     /**
-     * The ids of the turns a "Disconnected · new conversation" row goes before,
+     * The ids of the turns a "New conversation" row goes before,
      * in the turns' order — Graine began a new conversation under earlier lines
      * (`GraineChat.newConversationBefore`); empty when none.
      */

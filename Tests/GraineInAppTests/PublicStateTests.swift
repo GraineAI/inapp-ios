@@ -68,7 +68,7 @@ private func parse(_ text: String?) -> Any? {
             Issue.record("the marker is its own row kind")
             return
         }
-        #expect(line == GraineChatNewConversationLine(before: "t3", label: "Disconnected · new conversation", spoken: "Disconnected. A new conversation started."))
+        #expect(line == GraineChatNewConversationLine(before: "t3", label: "New conversation", spoken: "A new conversation started."))
         #expect(line.id == "fresh-t3")
         let plain = GraineChatRows.build(turns, newConversationBefore: [], now: now, calendar: calendar)
         #expect(plain.map(\.id) == GraineChatRows.build(turns, now: now, calendar: calendar).map(\.id), "no markers: exactly build(_:)'s rows")

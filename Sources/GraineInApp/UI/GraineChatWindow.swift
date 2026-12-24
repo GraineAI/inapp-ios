@@ -72,7 +72,7 @@ struct GraineChatWindow: View {
     var wasOnline: Bool = false
     /// Graine ended the conversation itself (idle, or its time limit): the header says "Disconnected".
     var disconnected: Bool = false
-    /// The turns "Disconnected · new conversation" is drawn before: a new conversation under earlier lines.
+    /// The turns "New conversation" is drawn before: a new conversation under earlier lines.
     var marks: Set<String> = []
     /// The dashboard's loader, and its words for each moment.
     var loader: GraineLoaderLook = Loaders.resolve(nil)
@@ -1182,7 +1182,7 @@ struct GraineChatWindow: View {
     }
 
     /**
-     * "Disconnected · new conversation", drawn as a day separator is (DESIGN.md
+     * "New conversation", drawn as a day separator is (DESIGN.md
      * "A new conversation under earlier lines"): the server began a new
      * conversation where this one could not continue.
      */

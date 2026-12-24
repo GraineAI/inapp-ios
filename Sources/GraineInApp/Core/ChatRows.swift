@@ -21,8 +21,8 @@ import Foundation
  *     }
  *
  * With `newConversationBefore:` (`GraineChat.newConversationBefore`) the rows
- * are the window's own (`GraineChatWindowRow`), the "Disconnected · new
- * conversation" marker among them.
+ * are the window's own (`GraineChatWindowRow`), the "New conversation" marker
+ * among them.
  */
 
 /// Which day a separator names: the contract's "today", "yesterday", or the local date.
@@ -80,16 +80,16 @@ typealias ChatRow = GraineChatRow
 typealias ChatRows = GraineChatRows
 
 /**
- * The "Disconnected · new conversation" row (DESIGN.md "A new conversation
+ * The "New conversation" row (DESIGN.md "A new conversation
  * under earlier lines"): Graine began a new conversation under earlier lines.
  * The window's own row — never a turn, never sent.
  */
 public struct GraineChatNewConversationLine: Equatable, Sendable {
     /// The id of the turn it goes before.
     public let before: String
-    /// What it says: "Disconnected · new conversation".
+    /// What it says: "New conversation".
     public let label: String
-    /// What a screen reader says for it: "Disconnected. A new conversation started."
+    /// What a screen reader says for it: "A new conversation started."
     public let spoken: String
 
     /// Stable while the conversation grows: `fresh-` and the turn's id.
@@ -99,7 +99,7 @@ public struct GraineChatNewConversationLine: Equatable, Sendable {
 /**
  * One row of the SDK's own chat window, for a chat of your own:
  * `GraineChatRows.build(_:newConversationBefore:now:calendar:)` — the rows
- * `GraineChatRow` lists, and the "Disconnected · new conversation" marker
+ * `GraineChatRow` lists, and the "New conversation" marker
  * where Graine began a new conversation under earlier lines.
  */
 public enum GraineChatWindowRow: Equatable, Identifiable {
@@ -122,7 +122,7 @@ public enum GraineChatWindowRow: Equatable, Identifiable {
 
 /**
  * A row of the SDK's own chat window: one of the rows above, or its
- * "Disconnected · new conversation" marker (DESIGN.md "A new conversation
+ * "New conversation" marker (DESIGN.md "A new conversation
  * under earlier lines") — the window's own row, never a turn; public as
  * `GraineChatWindowRow`.
  */
@@ -203,7 +203,7 @@ public enum GraineChatRows {
 
     /**
      * The rows the SDK's own chat window draws: `build(_:now:calendar:)`'s,
-     * with a "Disconnected · new conversation" marker before each turn in
+     * with a "New conversation" marker before each turn in
      * `newConversationBefore` (`GraineChat.newConversationBefore`), after that
      * turn's day line — and never above everything: with nothing earlier drawn
      * there is nothing to set apart. Rebuild whenever either changes.
@@ -223,9 +223,9 @@ public enum GraineChatRows {
     }
 
     /// The window's marker where the server began a new conversation under earlier lines.
-    static let newConversationLabel = "Disconnected · new conversation"
+    static let newConversationLabel = "New conversation"
     /// What a screen reader says for it.
-    static let newConversationSpoken = "Disconnected. A new conversation started."
+    static let newConversationSpoken = "A new conversation started."
 
     /**
      * The window's rows: `rows` with the marker before each turn in `marks`,

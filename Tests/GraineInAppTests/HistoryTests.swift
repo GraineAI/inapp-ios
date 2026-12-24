@@ -298,8 +298,8 @@ private func ms(_ d: Date) -> Int64 { Int64((d.timeIntervalSince1970 * 1000).rou
     }
 
     @Test func itsWordsAndWhatAScreenReaderSays() {
-        #expect(ChatRows.newConversationLabel == "Disconnected · new conversation")
-        #expect(ChatRows.newConversationSpoken == "Disconnected. A new conversation started.")
+        #expect(ChatRows.newConversationLabel == "New conversation")
+        #expect(ChatRows.newConversationSpoken == "A new conversation started.")
     }
 }
 
