@@ -1,3 +1,9 @@
+## 0.16.3
+
+- **The same library as 0.16.2, with the new number.** Every Graine library has the same version, and this one changes how
+  the Android library loads an agent's typeface. Nothing in `GraineInApp` or `GraineInAppRTC` changed, and there is
+  nothing to change in your app. Update both together.
+
 ## 0.16.2
 
 - **A new chat under earlier messages is marked "New conversation".** When the conversation on screen can't go on and the
