@@ -308,7 +308,9 @@ public final class GraineInApp: ObservableObject {
     private var contextWatchers: [UUID: ([String: Any]) -> Void] = [:]
     /// A live native call of this agent's, taking the app's events (`GraineCalls`): true when it took one.
     private var eventTakers: [UUID: (String) -> Bool] = [:]
-    private var contextWindowOpen = false
+    /// The 400 ms after a frame, while they run: changes wait for their end.
+    private var contextWindow: DispatchWorkItem?
+    /// Something the frame carries changed, and none has gone out since.
     private var contextDirty = false
     private var sessionWaiters: [(GraineSessionConfig?) -> Void] = []
     private var sessionLoading = false
@@ -516,6 +518,8 @@ public final class GraineInApp: ObservableObject {
     /// The guide's action names, and the screen as it last saw it — for a frame built off the main thread. Under stateLock.
     private var guideNames: [String] = []
     private var guidePage: [String: Any]?
+    /// The marked screen as the last frame carried it. Main thread.
+    private var guideSent: AppGuide.Snapshot?
     /// Tests only: the screen the guide runs on (in an app, the UIKit stage above its window).
     var guideScreenMaker: ((GraineInApp, AppGuideSettings) -> AppGuideScreen?)?
     #if os(iOS)
@@ -1584,11 +1588,8 @@ public final class GraineInApp: ObservableObject {
     /// Coalesced: a screen that updates on every keystroke is sent at most every 400ms.
     private func scheduleContext() {
         onMain {
-            if self.contextWindowOpen {
-                self.contextDirty = true
-                return
-            }
-            self.flushContext()
+            self.contextDirty = true
+            if self.contextWindow == nil { self.flushContext() }
         }
     }
 
@@ -1596,35 +1597,40 @@ public final class GraineInApp: ObservableObject {
     private func scheduleContextTrailing() {
         onMain {
             self.contextDirty = true
-            if !self.contextWindowOpen { self.openContextWindow() }
+            if self.contextWindow == nil { self.openContextWindow() }
         }
+    }
+
+    /**
+     * The agent is about to hear what the page guide did: a screen it hasn't been sent as it is now — a change still
+     * waiting for its turn, or one of the marks nobody has told us of — goes before that, whatever the pace (contract
+     * page-guide/1 §10.3). Main thread.
+     */
+    func sendScreenNow() {
+        if contextDirty || guideRunner?.snapshot() != guideSent { flushContext() }
     }
 
     /// Main thread. Opens the window without sending; whatever is waiting at its end goes then.
     private func openContextWindow() {
-        contextWindowOpen = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(GraineInApp.contextThrottleMs)) { [weak self] in
+        contextWindow?.cancel()
+        let window = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            self.contextWindowOpen = false
-            if self.contextDirty {
-                self.contextDirty = false
-                self.flushContext()
-            }
+            self.contextWindow = nil
+            if self.contextDirty { self.flushContext() }
         }
+        contextWindow = window
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(GraineInApp.contextThrottleMs), execute: window)
     }
 
     private func flushContext() {
-        guard let frame = currentContextFrame() else { return }
-        for watch in Array(contextWatchers.values) { watch(frame) }
-        contextWindowOpen = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(GraineInApp.contextThrottleMs)) { [weak self] in
-            guard let self = self else { return }
-            self.contextWindowOpen = false
-            if self.contextDirty {
-                self.contextDirty = false
-                self.flushContext()
-            }
+        // Before it is built: what changes while it is, goes with the next one.
+        contextDirty = false
+        guard let frame = currentContextFrame() else {
+            contextDirty = true
+            return
         }
+        for watch in Array(contextWatchers.values) { watch(frame) }
+        openContextWindow()
     }
 
     // MARK: - Friction: noticing the customer is stuck
@@ -1678,11 +1684,14 @@ public final class GraineInApp: ObservableObject {
     /// A conversation is open with this agent — voice or chat: the guide's buddy rides an iPad's pointer. Main thread.
     var guideConversationOpen: Bool { voiceLive || chatLive }
 
-    /// The screen the app set (`setScreen`): the guide's veto hears it.
-    var screenName: String? {
+    /// That conversation is typed, not a call: no voice goes with what the guide shows. Main thread.
+    var guideTyped: Bool { chatLive && !voiceLive }
+
+    /// The screen the app set (`setScreen`): the guide names it in its answers, and its veto hears it.
+    var screenNow: GraineScreen? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return screen?.screen
+        return screen
     }
 
     /**
@@ -1715,6 +1724,7 @@ public final class GraineInApp: ObservableObject {
         for unregister in unregisters { unregister() }
         guideRunner = nil
         guideSettings = nil
+        guideSent = nil
         stateLock.lock()
         guideNames = []
         guidePage = nil
@@ -1742,6 +1752,7 @@ public final class GraineInApp: ObservableObject {
         }
         guard let runner = guideRunner else { return nil }
         let snapshot = runner.snapshot()
+        guideSent = snapshot
         let page: [String: Any]? = snapshot.elements.isEmpty && (snapshot.omitted ?? 0) == 0 ? nil : snapshot.json
         stateLock.lock()
         guidePage = page
@@ -1753,6 +1764,15 @@ public final class GraineInApp: ObservableObject {
     private func guideConversationChanged() {
         #if os(iOS)
         if guideRunner != nil { GraineGuideStage.shared.follow() }
+        #endif
+        // What stayed to be read beside a typed answer goes with that conversation; a call has the agent's voice.
+        if !guideTyped { guideLetGo() }
+    }
+
+    /// The person has seen what the guide left for them to read, or went on: it goes, never before its own time. Main thread.
+    func guideLetGo() {
+        #if os(iOS)
+        if guideRunner != nil { GraineGuideStage.shared.letGo() }
         #endif
     }
 

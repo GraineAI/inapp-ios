@@ -136,4 +136,50 @@ struct GraineCaptionCard: View {
         .accessibilityElement(children: .combine)
     }
 }
+
+/**
+ * The agent's answer while the page guide has the chat folded away (contract
+ * page-guide/1 §10.4): its words on the card a call's captions use, above the
+ * bar, so what the guide shows and what it says are on the screen together. A
+ * tap shows the chat again. It never stands on what the guide shows: while it
+ * would, it gives way, its place kept. VoiceOver hears an answer once, when it
+ * is whole.
+ */
+struct GraineFoldedCard: View {
+    let tokens: GraineThemeTokens
+    let type: GraineType
+    let accent: Color
+    let words: AppGuide.FoldedWords
+    let motion: Animation?
+    @ObservedObject var place: GuideFoldedPlace
+    let onTap: () -> Void
+
+    @State private var said: String?
+
+    var body: some View {
+        Group {
+            if place.givesWay { card.hidden() } else { card }
+        }
+        .background(GuideFoldedRegion(place: place))
+        .animation(motion, value: place.givesWay)
+        .onAppear { say() }
+        .onChange(of: words) { _ in say() }
+    }
+
+    private var card: some View {
+        GraineCaptionCard(tokens: tokens, type: type, accent: accent, line: GraineCaption(role: .agent, text: words.text, live: words.live))
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTap)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(words.text)
+            .accessibilityHint("Shows the chat")
+            .accessibilityAddTraits(.isButton)
+    }
+
+    private func say() {
+        guard !words.live, words.text != said else { return }
+        said = words.text
+        GraineGuideStage.announce(words.text)
+    }
+}
 #endif

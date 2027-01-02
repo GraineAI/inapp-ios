@@ -1,5 +1,6 @@
 #if os(iOS)
 import Foundation
+import SwiftUI
 import Testing
 import UIKit
 @testable import GraineInApp
@@ -7,7 +8,8 @@ import UIKit
 /*
  * 0.16.0, THE GUIDE ON A REAL SCREEN (contract page-guide/1 §10.2, §10.4) — what a mark says of the view it is on and
  * how it is used, and what the guide draws: a ring with its tag and its note, which keep to their element, glide to the
- * next and stay on the screen; an arrow only beside a pointer. Runs on an iOS simulator (UIKit): xcodebuild test -scheme
+ * next, stay on the screen and, beside a typed answer, stay until they may go; the card with that answer, which gives
+ * way to what is ringed; an arrow only beside a pointer. Runs on an iOS simulator (UIKit): xcodebuild test -scheme
  * GraineInApp -destination 'platform=iOS Simulator,…' -only-testing:GraineInAppTests/GuideStageTests
  */
 @MainActor
@@ -209,6 +211,149 @@ import UIKit
         #expect(to(700, 40).y == 600)
     }
 
+    @Test func aScrollViewGoesPastTheBarOverItsEnd() {
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        scroll.contentInsetAdjustmentBehavior = .never
+        scroll.contentSize = CGSize(width: 390, height: 3_000)
+        scroll.contentOffset = CGPoint(x: 0, y: 1_000)
+        // The bar at 738 on the screen, in the list's own points.
+        let bar = CGRect(x: 12, y: 1_738, width: 366, height: 60)
+        func to(_ y: CGFloat) -> CGFloat {
+            guideOffset(scroll, showing: CGRect(x: 20, y: y, width: 350, height: 56), under: [bar]).y
+        }
+        #expect(to(1_300) == 1_000, "clear of it: it stays put")
+        #expect(to(1_730) == 1_132, "behind it: 24 clear of the 60 above the bar")
+        #expect(to(2_200) == 1_602, "from below, in one go")
+        #expect(to(800) == 776, "above: as without a bar")
+        #expect(to(2_940) == 2_156, "the last of it: no farther than the end")
+        // A list that pages keeps to whole pages, bar or no bar.
+        scroll.isPagingEnabled = true
+        scroll.contentOffset = CGPoint(x: 0, y: 844)
+        let there = CGRect(x: 12, y: 1_582, width: 366, height: 60)
+        #expect(guideOffset(scroll, showing: CGRect(x: 20, y: 1_590, width: 350, height: 56), under: [there]).y == 844, "behind it, on the page in view")
+        #expect(guideOffset(scroll, showing: CGRect(x: 20, y: 1_700, width: 350, height: 56), under: [there]).y == 1_688, "on the next page")
+    }
+
+    /// A list over the whole screen with the bar floating over its end, and the chat's card above the bar.
+    private func listUnderABar() -> (UIWindow, UIScrollView, GuideOwnRegionView, GuideOwnRegionView) {
+        let (window, screen) = scene()
+        let list = UIScrollView(frame: screen.bounds)
+        list.contentInsetAdjustmentBehavior = .never
+        list.contentSize = CGSize(width: 390, height: 2_000)
+        screen.addSubview(list)
+        // All of what the SDK has there as the chat folds away, and the bar: what stays.
+        let whole = GuideOwnRegionView(frame: CGRect(x: 12, y: 300, width: 366, height: 498))
+        let bar = GuideOwnRegionView(frame: CGRect(x: 12, y: 738, width: 366, height: 60))
+        bar.stays = true
+        screen.addSubview(whole)
+        screen.addSubview(bar)
+        return (window, list, whole, bar)
+    }
+
+    @Test func whatIsBehindTheBarIsScrolledClearOfItAndTheChatFoldingAwayDoesNotCount() throws {
+        let (window, list, whole, bar) = listUnderABar()
+        defer { whole.removeFromSuperview(); bar.removeFromSuperview() }
+        #expect(GraineGuideStage.shared.standing(in: window) == [bar.frame])
+        let behind = UILabel(frame: CGRect(x: 20, y: 730, width: 350, height: 56)), clear = UILabel(frame: CGRect(x: 20, y: 400, width: 350, height: 56))
+        list.addSubview(behind)
+        list.addSubview(clear)
+        let a = mark(behind, "Wallet"), b = mark(clear, "Orders")
+        defer { GuideRegistry.shared.remove(a.id); GuideRegistry.shared.remove(b.id) }
+        #expect(!b.scrollIntoView(animated: false) && list.contentOffset.y == 0, "under the chat that folds away, in sight without it")
+        #expect(a.scrollIntoView(animated: false))
+        let at = try #require(a.place(in: window))
+        #expect(at.y + at.height == 654)
+        #expect(!a.scrollIntoView(animated: false), "clear of it now")
+        // Fixed on the screen, in no list: it stays where it is, at once.
+        let fixed = UIButton(frame: CGRect(x: 20, y: 740, width: 350, height: 50))
+        list.superview?.addSubview(fixed)
+        let c = mark(fixed, "Pay")
+        defer { GuideRegistry.shared.remove(c.id) }
+        #expect(!c.scrollIntoView(animated: false))
+    }
+
+    @Test func aMarkThatMovesItsListItselfIsAskedToGoPastTheBar() async throws {
+        let (window, _, whole, bar) = listUnderABar()
+        defer { whole.removeFromSuperview(); bar.removeFromSuperview() }
+        // Its own way brought it to the end of its list: behind the bar.
+        var y: CGFloat = 844 - 56
+        var asked: [CGFloat] = []
+        var answers = true
+        let made = GraineGuide.register(GraineGuideTarget(
+            name: "Wallet", role: .button, frame: { CGRect(x: 20, y: y, width: 350, height: 56) }, scrollIntoView: {},
+            scrollBy: { far, done in
+                asked.append(far)
+                y -= far
+                if answers { done(far) }
+            }
+        ))
+        defer { made.remove() }
+        func past() async -> Double {
+            let from = CACurrentMediaTime()
+            await withCheckedContinuation { done in GraineGuideStage.shared.goPastTheBar(made.id, in: window) { done.resume() } }
+            return CACurrentMediaTime() - from
+        }
+        #expect(await past() < 0.5)
+        #expect(asked == [190] && y + 56 == 654)
+        // Clear of it: it isn't asked again.
+        _ = await past()
+        #expect(asked.count == 1)
+        // One that never answers is waited for a second at most.
+        y = 760
+        answers = false
+        let waited = await past()
+        #expect(waited > 0.9 && waited < 2 && asked.count == 2)
+    }
+
+    @Test func aListOnItsOwnWayToTheMarkIsAskedAgainOnceItIsStill() async throws {
+        let (window, _, whole, bar) = listUnderABar()
+        defer { whole.removeFromSuperview(); bar.removeFromSuperview() }
+        var y: CGFloat = 844 - 20
+        var asked: [CGFloat] = []
+        var takes: (CGFloat) -> CGFloat = { _ in 0 }
+        let made = GraineGuide.register(GraineGuideTarget(
+            name: "Wallet", role: .button, frame: { CGRect(x: 20, y: y, width: 350, height: 56) }, scrollIntoView: {},
+            scrollBy: { far, done in
+                asked.append(far)
+                let went = takes(far)
+                y -= went
+                done(went)
+            }
+        ))
+        defer { made.remove() }
+        func past() async -> Double {
+            let from = CACurrentMediaTime()
+            await withCheckedContinuation { done in GraineGuideStage.shared.goPastTheBar(made.id, in: window) { done.resume() } }
+            return CACurrentMediaTime() - from
+        }
+        // Compose's list set off late to bring it in: it takes no step of ours until the mark is there, behind the bar.
+        Task {
+            for step in [10, 26] as [CGFloat] {
+                await pause(60)
+                y -= step
+            }
+            takes = { $0 }
+        }
+        #expect(await past() < 0.9)
+        #expect(asked.count == 2 && y + 56 == 654)
+        // At its end: as far as it goes, asked once more, and left there.
+        asked = []
+        y = 760
+        var left: CGFloat = 30
+        takes = { far in
+            let went = min(far, left)
+            left -= went
+            return went
+        }
+        #expect(await past() < 0.6)
+        #expect(asked.count == 2 && y == 730)
+        // Asked three times at most, however little it goes each time.
+        asked = []
+        takes = { _ in 2 }
+        _ = await past()
+        #expect(asked.count == 3 && y == 724)
+    }
+
     @Test func aListInsideAListIsTakenThereOnce() throws {
         let (window, screen) = scene()
         let outer = UIScrollView(frame: screen.bounds)
@@ -269,6 +414,170 @@ import UIKit
         // A card over a part of the list leaves the list.
         dialog.frame = CGRect(x: 0, y: 500, width: 390, height: 344)
         #expect(stage.mainScroll(window) === list)
+    }
+
+    @Test func aChatBesideTheAppIsKnownToStandOnWhatIsUnderItsMiddle() {
+        let (window, screen) = scene()
+        let chat = GuideOwnRegionView(frame: CGRect(x: 180, y: 300, width: 200, height: 400))
+        screen.addSubview(chat)
+        defer { chat.removeFromSuperview() }
+        let stage = GraineGuideStage.shared
+        func covered(_ x: Double, _ y: Double, _ width: Double) -> Bool {
+            stage.chatCovers(AppGuide.Rect(x: x, y: y, width: width, height: 40), in: window)
+        }
+        #expect(!covered(20, 500, 350), "the bar, or a chat that folded already")
+        chat.chat = true
+        #expect(covered(20, 500, 350), "across the screen")
+        #expect(!covered(20, 500, 200) && !covered(20, 200, 350), "beside it, above it")
+        chat.isHidden = true
+        #expect(!covered(20, 500, 350))
+    }
+
+    @Test func theKeyboardOfAChatBesideTheAppStandsOnItTooWhileItIsTypedIn() {
+        let (window, screen) = scene()
+        let chat = GuideOwnRegionView(frame: CGRect(x: 180, y: 100, width: 200, height: 300))
+        let message = UITextField(frame: CGRect(x: 190, y: 350, width: 180, height: 40))
+        let pincode = UITextField(frame: CGRect(x: 20, y: 60, width: 150, height: 40))
+        for v in [chat, message, pincode] as [UIView] { screen.addSubview(v) }
+        chat.chat = true
+        let keys = CGRect(x: 0, y: 500, width: 390, height: 344)
+        func keyboard(_ name: Notification.Name) {
+            NotificationCenter.default.post(name: name, object: nil, userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: keys)])
+        }
+        defer {
+            keyboard(UIResponder.keyboardWillHideNotification)
+            chat.removeFromSuperview()
+        }
+        let stage = GraineGuideStage.shared
+        func covered() -> Bool { stage.chatCovers(AppGuide.Rect(x: 20, y: 700, width: 350, height: 44), in: window) }
+        #expect(message.becomeFirstResponder())
+        #expect(!covered() && stage.standing(in: window).isEmpty, "no keyboard on the screen")
+        keyboard(UIResponder.keyboardWillChangeFrameNotification)
+        #expect(covered() && stage.standing(in: window) == [keys], "a button at the foot of the screen")
+        #expect(pincode.becomeFirstResponder())
+        #expect(!covered() && stage.standing(in: window).isEmpty, "the app's own field: the chat going would not put it away")
+    }
+
+    @Test func theBarCountsWhereItComesToRestWhenTheKeyboardLeavesWithTheChat() {
+        let (window, screen) = scene()
+        // The person types in the chat: the keyboard has the bar 290 up, the chat on it, what the agent drew above that.
+        let bar = GuideOwnRegionView(frame: CGRect(x: 12, y: 448, width: 366, height: 60))
+        let chat = GuideOwnRegionView(frame: CGRect(x: 12, y: 140, width: 366, height: 300))
+        let drawn = GuideOwnRegionView(frame: CGRect(x: 12, y: 32, width: 366, height: 100))
+        let message = UITextField(frame: CGRect(x: 30, y: 390, width: 300, height: 40))
+        let pincode = UITextField(frame: CGRect(x: 20, y: 520, width: 150, height: 30))
+        for v in [bar, chat, drawn, message, pincode] as [UIView] { screen.addSubview(v) }
+        for v in [bar, drawn] {
+            v.stays = true
+            v.raised = 290
+        }
+        chat.chat = true
+        func keyboard(_ name: Notification.Name) {
+            let keys = CGRect(x: 0, y: 516, width: 390, height: 328)
+            NotificationCenter.default.post(name: name, object: nil, userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: keys)])
+        }
+        defer {
+            keyboard(UIResponder.keyboardWillHideNotification)
+            for v in [bar, chat, drawn] { v.removeFromSuperview() }
+        }
+        let stage = GraineGuideStage.shared
+        func on(_ y: CGFloat) -> [CGRect] {
+            [CGRect(x: 12, y: y, width: 366, height: 60), CGRect(x: 12, y: y - 108, width: 366, height: 100)]
+        }
+        #expect(message.becomeFirstResponder())
+        keyboard(UIResponder.keyboardWillChangeFrameNotification)
+        #expect(stage.rested(in: window) == on(738), "down on its foot, and what the agent drew right on it")
+        #expect(pincode.becomeFirstResponder())
+        #expect(stage.rested(in: window) == on(448), "up for a field of the app's own, which stays")
+    }
+
+    @Test func aNoteChosenAsTheChatFoldsIsRightOnceTheBarIsDown() async {
+        let (window, screen) = scene()
+        // The bar 290 up with the chat's keyboard, the card for the answer's words on it, a button at the screen's foot.
+        let bar = GuideOwnRegionView(frame: CGRect(x: 12, y: 448, width: 366, height: 60))
+        let chat = GuideOwnRegionView(frame: CGRect(x: 12, y: 140, width: 366, height: 300))
+        let message = UITextField(frame: CGRect(x: 30, y: 390, width: 300, height: 40))
+        let pincode = UITextField(frame: CGRect(x: 20, y: 520, width: 150, height: 30))
+        let place = GuideFoldedPlace()
+        let card = UIHostingController(rootView: GuideFoldedRegion(place: place))
+        card.view.frame = CGRect(x: 12, y: 384, width: 366, height: 56)
+        for v in [bar, chat, card.view, message, pincode] as [UIView] { screen.addSubview(v) }
+        (bar.stays, bar.raised, chat.chat) = (true, 290, true)
+        window.layoutIfNeeded()
+        await pause(50)
+        let keys = CGRect(x: 0, y: 516, width: 390, height: 328)
+        func keyboard(_ name: Notification.Name) {
+            NotificationCenter.default.post(name: name, object: nil, userInfo: [UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: keys)])
+        }
+        defer {
+            keyboard(UIResponder.keyboardWillHideNotification)
+            for v in [bar, chat, card.view] as [UIView] { v.removeFromSuperview() }
+        }
+        let stage = GraineGuideStage.shared
+        func at(_ y: CGFloat) -> AppGuide.Rect { AppGuide.Rect(x: 12, y: Double(y), width: 366, height: 60) }
+        func taken(_ r: AppGuide.Rect) -> Bool { stage.taken(in: window).contains(r) }
+        /// Which side a note chooses now beside an element this high up, ringed: 0 under it, 1 above it.
+        func chosen(_ y: Double) -> Int {
+            stage.makeWay(for: CGRect(x: 12, y: y - 8, width: 366, height: 64))
+            return AppGuide.notePlace(AppGuide.Rect(x: 20, y: y, width: 350, height: 48), AppGuide.Size(width: 90, height: 30),
+                                      AppGuide.Size(width: 390, height: 844), side: -1, taken: { stage.taken(in: window) }).side
+        }
+
+        // The keyboard is there for a field of the app's own, and stays: everything as it is.
+        #expect(pincode.becomeFirstResponder())
+        keyboard(UIResponder.keyboardWillChangeFrameNotification)
+        stage.comesToRest(in: window)
+        #expect(taken(AppGuide.Rect(keys)) && taken(at(448)) && !taken(at(738)))
+        stage.makeWay(for: CGRect(x: 12, y: 662, width: 366, height: 64))
+        #expect(!place.givesWay, "the bar stays up, and its card with it")
+
+        // The chat's: it leaves, and the chat on its way out is in nobody's way.
+        #expect(message.becomeFirstResponder())
+        stage.comesToRest(in: window)
+        #expect(!taken(AppGuide.Rect(keys)) && !taken(AppGuide.Rect(chat.frame)) && taken(at(448)) && taken(at(738)))
+        #expect(chosen(670) == 1, "never where the bar comes down")
+        #expect(place.givesWay, "and the words don't come down over the button")
+        #expect(chosen(380) == 1, "a button the app's own layout still has up with the bar: not on the bar either")
+        #expect(chosen(610) == 1, "one just above where the words will stand")
+        #expect(chosen(300) == 0)
+        // As long as the bar is on its way, a sheet's goes down late.
+        bar.frame.origin.y = 600
+        await pause(500)
+        #expect(taken(at(600)) && taken(at(738)))
+        bar.frame.origin.y = 738
+        keyboard(UIResponder.keyboardWillHideNotification)
+        #expect(chosen(670) == 1)
+        // It is there. Up again with the keyboard, everything counts where it is.
+        bar.frame.origin.y = 448
+        keyboard(UIResponder.keyboardWillChangeFrameNotification)
+        #expect(taken(at(448)) && !taken(at(738)) && taken(AppGuide.Rect(keys)))
+    }
+
+    @Test func theAppsListBehindTheChatIsTheScreensAndTheChatsThreadNever() {
+        let (window, screen) = scene()
+        let list = UIScrollView(frame: screen.bounds), thread = UIScrollView(frame: CGRect(x: 0, y: 100, width: 390, height: 640))
+        list.contentSize = CGSize(width: 390, height: 3_000)
+        thread.contentSize = CGSize(width: 390, height: 2_000)
+        screen.addSubview(list)
+        // The bar's chat in a view of its own: the thread drawn over what says whose it is, as SwiftUI lays them out.
+        let bar = UIView(frame: screen.bounds), chat = GuideOwnRegionView(frame: screen.bounds), within = UIView(frame: screen.bounds)
+        screen.addSubview(bar)
+        bar.addSubview(chat)
+        bar.addSubview(within)
+        within.addSubview(thread)
+        defer { chat.removeFromSuperview() }
+        let stage = GraineGuideStage.shared
+        #expect(stage.ownRects(window) == [screen.bounds])
+        #expect(stage.mainScroll(window) === list, "all of it behind the chat")
+        // An iPad's panel over the middle of the list.
+        chat.frame = CGRect(x: 100, y: 200, width: 280, height: 600)
+        thread.frame = CGRect(x: 100, y: 260, width: 280, height: 480)
+        #expect(stage.mainScroll(window) === list)
+        list.isHidden = true
+        #expect(stage.mainScroll(window) == nil, "the thread is the SDK's own")
+        #expect(GraineGuideStage.isOver(thread, chat) && !GraineGuideStage.isOver(chat, thread))
+        #expect(GraineGuideStage.isOver(thread, within) && !GraineGuideStage.isOver(within, thread), "inside it")
+        #expect(!GraineGuideStage.isOver(list, chat))
     }
 
     // MARK: The ring, its tag and its note
@@ -466,6 +775,160 @@ import UIKit
         b.ring(4, note: "", color: .systemTeal, ms: 60_000, reduced: true, place: { AppGuide.Rect(x: 40, y: 600, width: 300, height: 44) }, taken: { [] })
         #expect(b.ringed == 4 && !b.tagged)
         b.removeFromSuperview()
+    }
+
+    // MARK: Beside a typed answer
+
+    private func hold(_ b: GuideBuddyView, _ id: Int, _ element: AppGuide.Rect, _ words: String = "Ava", taken: @escaping () -> [AppGuide.Rect] = { [] }) {
+        b.hold(id, words, color: .systemTeal, reduced: true, stop: nil, place: { element }, taken: taken) { _ in }
+    }
+
+    @Test func aHighlightStaysPastItsTimeUntilItMayGo() async {
+        let (b, card) = buddy()
+        let element = AppGuide.Rect(x: 40, y: 300, width: 300, height: 44)
+        b.ring(1, note: "Best for small teams", color: .systemTeal, ms: 100, stayMs: 60_000, reduced: true, place: { element }, taken: { [] })
+        await frames(b, 100 + AppGuide.Motion.fadeMs + 120)
+        #expect(b.ringed == 1 && !card.isHidden && card.alpha == 1, "there is no voice to have gone with it")
+        b.letGo()
+        await frames(b, AppGuide.Motion.fadeMs + 120)
+        #expect(b.ringed == nil && card.isHidden)
+        // It may go before its own time is over: it keeps that.
+        b.ring(1, note: "", color: .systemTeal, ms: 500, stayMs: 60_000, reduced: true, place: { element }, taken: { [] })
+        b.letGo()
+        await frames(b, 200)
+        #expect(b.ringed == 1)
+        await frames(b, 300 + AppGuide.Motion.fadeMs + 120)
+        #expect(b.ringed == nil)
+        b.removeFromSuperview()
+    }
+
+    @Test func whatWasPointedAtStaysWithItsTagUntilSomethingElseIsShown() async {
+        let (b, _) = buddy()
+        let first = AppGuide.Rect(x: 20, y: 300, width: 350, height: 44), second = AppGuide.Rect(x: 20, y: 500, width: 350, height: 44)
+        hold(b, 1, first)
+        b.rest(100, stayMs: 60_000, back: { nil })
+        await frames(b, 100 + AppGuide.Motion.fadeMs + 120)
+        #expect(b.ringed == 1 && b.tagged && tag(b).alpha == 1)
+        // A tap that follows rests its own time and goes: done is done.
+        hold(b, 2, second, "Ava · Tapping Continue")
+        b.rest(100, back: { nil })
+        await frames(b, 100 + AppGuide.Motion.fadeMs + 120)
+        #expect(b.ringed == nil && !b.tagged)
+        // So does a tap on the very element that stayed.
+        hold(b, 1, first)
+        b.rest(100, stayMs: 60_000, back: { nil })
+        hold(b, 1, first, "Ava · Tapping Wallet")
+        b.rest(100, back: { nil })
+        await frames(b, 100 + AppGuide.Motion.fadeMs + 120)
+        #expect(b.ringed == nil && !b.tagged)
+        b.removeFromSuperview()
+    }
+
+    @Test func theTagFindsItsSideAgainWhenWhatStandsThereChanges() async {
+        let (b, _) = buddy()
+        let element = AppGuide.Rect(x: 20, y: 500, width: 350, height: 44)
+        var taken: [AppGuide.Rect] = []
+        hold(b, 1, element, taken: { taken })
+        b.rest(100, stayMs: 60_000, back: { nil })
+        #expect(tag(b).frame.minY == 558)
+        // The bar rises with the answer's card: the tag would be under it.
+        taken = [AppGuide.Rect(x: 0, y: 560, width: 390, height: 284)]
+        await frames(b, 60)
+        #expect(tag(b).frame.minY == 558, "it never jumps about by itself")
+        b.chooseAgain()
+        await frames(b, 60)
+        #expect(tag(b).frame.maxY == 486)
+        // The card goes again: under the element is free, and so is above it. It stays.
+        taken = []
+        b.chooseAgain()
+        await frames(b, 60)
+        #expect(tag(b).frame.maxY == 486)
+        b.removeFromSuperview()
+    }
+
+    @Test func theStageHearsWhereTheRingIsAndThatItWent() async {
+        let (b, _) = buddy()
+        var heard: [CGRect?] = []
+        b.drew = { heard.append($0) }
+        b.ring(1, note: "", color: .systemTeal, ms: 60, reduced: true, place: { AppGuide.Rect(x: 20, y: 300, width: 350, height: 44) }, taken: { [] })
+        let ring = heard.last.flatMap { $0 }
+        #expect(ring?.contains(CGRect(x: 20, y: 300, width: 350, height: 44)) == true)
+        await frames(b, 60 + AppGuide.Motion.fadeMs + 120)
+        #expect(heard.last == .some(nil))
+        b.removeFromSuperview()
+    }
+
+    @Test func theCardWithTheAnswerGivesWayToWhatIsRinged() async {
+        let (window, screen) = scene()
+        let stage = GraineGuideStage.shared
+        // The bar's whole place, and the card at the top of it.
+        let whole = CGRect(x: 16, y: 690, width: 358, height: 122)
+        let bar = GuideOwnRegionView(frame: whole)
+        screen.addSubview(bar)
+        let place = GuideFoldedPlace()
+        let card = UIHostingController(rootView: GuideFoldedRegion(place: place))
+        card.view.frame = CGRect(x: 16, y: 690, width: 358, height: 56)
+        screen.addSubview(card.view)
+        window.layoutIfNeeded()
+        await pause(50)
+        #expect(stage.ownRects(window) == [whole])
+        // The ring of a button that stands under it.
+        stage.makeWay(for: CGRect(x: 30, y: 650, width: 330, height: 60))
+        #expect(place.givesWay)
+        #expect(stage.ownRects(window) == [CGRect(x: 16, y: 746, width: 358, height: 66)], "its place is the app's, for a touch too")
+        // One clear of it: the card is back.
+        stage.makeWay(for: CGRect(x: 30, y: 600, width: 330, height: 60))
+        #expect(!place.givesWay && stage.ownRects(window) == [whole])
+        stage.makeWay(for: CGRect(x: 30, y: 700, width: 330, height: 30))
+        #expect(place.givesWay)
+        stage.makeWay(for: nil)
+        #expect(!place.givesWay, "the ring went")
+        bar.removeFromSuperview()
+        card.view.removeFromSuperview()
+    }
+
+    @Test func aCardAcrossAControlLeavesWhatIsAboveAndUnderIt() {
+        let bar = CGRect(x: 0, y: 100, width: 300, height: 200)
+        #expect(GraineGuideStage.without(CGRect(x: 0, y: 150, width: 300, height: 40), bar)
+            == [CGRect(x: 0, y: 100, width: 300, height: 50), CGRect(x: 0, y: 190, width: 300, height: 110)])
+        #expect(GraineGuideStage.without(CGRect(x: 0, y: 80, width: 300, height: 40), bar) == [CGRect(x: 0, y: 120, width: 300, height: 180)])
+        #expect(GraineGuideStage.without(bar, bar).isEmpty)
+        #expect(GraineGuideStage.without(CGRect(x: 0, y: 400, width: 300, height: 40), bar) == [bar])
+    }
+
+    // MARK: Another screen on its way in
+
+    /// A tab with a screen on a stack, in a window of its own. No window here has a scene, so nothing that slides in ever
+    /// arrives: that it is seen while it is on its way is what can be told.
+    private func tabbed(_ screens: Int = 1) -> (UIWindow, UITabBarController, UINavigationController) {
+        let (window, _) = scene()
+        let nav = UINavigationController()
+        nav.viewControllers = (0..<screens).map { _ in UIViewController() }
+        let tabs = UITabBarController()
+        tabs.viewControllers = [nav]
+        window.rootViewController = tabs
+        window.layoutIfNeeded()
+        return (window, tabs, nav)
+    }
+
+    @Test func aScreenPushedPresentedOrLeftIsOnItsWay() async {
+        let (pushing, tabs, nav) = tabbed()
+        await pause(50)
+        #expect(!GraineGuideStage.moving(tabs))
+        nav.pushViewController(UIViewController(), animated: true)
+        #expect(GraineGuideStage.moving(tabs), "pushed, inside a tab")
+
+        let (presenting, over, _) = tabbed()
+        await pause(50)
+        over.present(UIViewController(), animated: true)
+        #expect(GraineGuideStage.moving(over), "presented")
+
+        let (leaving, left, back) = tabbed(2)
+        await pause(50)
+        #expect(!GraineGuideStage.moving(left))
+        back.popViewController(animated: true)
+        #expect(GraineGuideStage.moving(left), "left again")
+        withExtendedLifetime((pushing, presenting, leaving)) {}
     }
 
     // MARK: Beside a pointer

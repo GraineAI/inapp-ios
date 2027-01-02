@@ -301,14 +301,16 @@ func guideScrollViews(around view: UIView) -> [UIScrollView] {
     return out
 }
 
-/// Bring a view into view through the scroll views around it; true when one moved.
+/// Bring a view into view through the scroll views around it, clear of the SDK's own bar over them; true when one moved.
 func guideScroll(_ view: UIView, animated: Bool) -> Bool {
     var moved = false
+    let bars = view.window.map { GraineGuideStage.shared.standing(in: $0) } ?? []
     // How far the views inside this one still have to take it.
     var ahead = CGPoint.zero
     for scroll in guideScrollViews(around: view) {
         let from = scroll.contentOffset
-        let to = guideOffset(scroll, showing: view.convert(view.bounds, to: scroll).offsetBy(dx: -ahead.x, dy: -ahead.y))
+        let to = guideOffset(scroll, showing: view.convert(view.bounds, to: scroll).offsetBy(dx: -ahead.x, dy: -ahead.y),
+                             under: bars.map { scroll.convert($0, from: nil) })
         if abs(to.x - from.x) < 1, abs(to.y - from.y) < 1 { continue }
         scroll.setContentOffset(to, animated: animated)
         if animated { ahead = CGPoint(x: ahead.x + to.x - from.x, y: ahead.y + to.y - from.y) }
@@ -320,10 +322,11 @@ func guideScroll(_ view: UIView, animated: Bool) -> Bool {
 /**
  * Where a scroll view goes to show a part of its content: just as far as it takes, 24 points clear of its top or bottom,
  * and by whole pages where it pages. What is in view stays put, and so does a part taller than the view that fills it.
+ * With one of the SDK's bars in its way, clear of that (`AppGuide.clearBy`): `bars`, in the scroll view's own points.
  * Worked out here: `scrollRectToVisible` does nothing in a view whose content has no width of its own (a column pinned to
  * the screen's sides).
  */
-func guideOffset(_ scroll: UIScrollView, showing part: CGRect) -> CGPoint {
+func guideOffset(_ scroll: UIScrollView, showing part: CGRect, under bars: [CGRect] = []) -> CGPoint {
     let inset = scroll.adjustedContentInset
     let seen = scroll.bounds.inset(by: inset)
     /// Along one way: how far to go on from `at`.
@@ -340,12 +343,20 @@ func guideOffset(_ scroll: UIScrollView, showing part: CGRect) -> CGPoint {
         }
         return min(max(to, ends.0), max(ends.0, ends.1))
     }
+    let down = (-inset.top, scroll.contentSize.height + inset.bottom - scroll.bounds.height)
+    let past = scroll.isPagingEnabled ? 0 : CGFloat(AppGuide.clearBy(AppGuide.Rect(part), AppGuide.Rect(seen), bars.map { AppGuide.Rect($0) }))
     return CGPoint(
         x: along(scroll.contentOffset.x, part.minX, part.maxX, seen: (seen.minX, seen.maxX), clear: 0, page: scroll.bounds.width,
                  ends: (-inset.left, scroll.contentSize.width + inset.right - scroll.bounds.width)),
-        y: along(scroll.contentOffset.y, part.minY, part.maxY, seen: (seen.minY, seen.maxY), clear: 24, page: scroll.bounds.height,
-                 ends: (-inset.top, scroll.contentSize.height + inset.bottom - scroll.bounds.height))
+        y: past != 0 ? min(max(scroll.contentOffset.y + past, down.0), max(down.0, down.1))
+            : along(scroll.contentOffset.y, part.minY, part.maxY, seen: (seen.minY, seen.maxY), clear: 24, page: scroll.bounds.height, ends: down)
     )
+}
+
+extension AppGuide.Rect {
+    init(_ r: CGRect) {
+        self.init(x: Double(r.minX), y: Double(r.minY), width: Double(r.width), height: Double(r.height))
+    }
 }
 
 /// The words a text field's protection is judged by (the website's card rule, and the apps' secret words): its name, hint, label and content type.

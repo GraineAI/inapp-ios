@@ -33,7 +33,27 @@ extension GraineObjC {
      */
     @objc(voiceBarViewControllerWithName:onClose:)
     public func voiceBarViewController(name: String?, onClose: (() -> Void)?) -> UIViewController {
-        host(GraineAgentBar(graine: graine, name: name, bottomInset: 8, draggable: false, surface: .voice, onClose: onClose))
+        bar(name: name, onReach: nil, onClose: onClose)
+    }
+
+    /**
+     * The same bar for a host that draws it only inside the room it gives, as
+     * Compose Multiplatform does. `onReach` hears, on the main thread, the room
+     * the bar takes, in points from the lower edge of its view: `height`, about
+     * 90 alone and more with its chat or a component above it, and `lift`, how
+     * far the keyboard has raised it. Give the view both together, its lower
+     * edge where it is.
+     */
+    @objc(voiceBarViewControllerWithName:onReach:onClose:)
+    public func voiceBarViewController(name: String?, onReach: @escaping (_ height: Double, _ lift: Double) -> Void, onClose: (() -> Void)?) -> UIViewController {
+        bar(name: name, onReach: { onReach(Double($0), Double($1)) }, onClose: onClose)
+    }
+
+    private func bar(name: String?, onReach: ((CGFloat, CGFloat) -> Void)?, onClose: (() -> Void)?) -> UIViewController {
+        host(GraineAgentBar(config: GraineAgentBarConfig(
+            graine: graine, name: name, accent: nil, bottomInset: 8, draggable: false, initialOffset: 0, onPlacementChange: nil,
+            autoAttach: true, surface: .voice, onClose: onClose, inPlace: true, onReach: onReach
+        ), accessory: EmptyView()))
     }
 
     /**
@@ -50,9 +70,29 @@ extension GraineObjC {
     }
 
     private func host<V: View>(_ view: V) -> UIViewController {
-        let controller = UIHostingController(rootView: view)
+        let controller = GraineHostedScreen(rootView: view)
         controller.view.backgroundColor = .clear
         return controller
+    }
+}
+
+/// A screen of ours in a view of the host's.
+final class GraineHostedScreen<Content: View>: UIHostingController<Content> {
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        view.graineOpensItsWrapper()
+    }
+}
+
+extension UIView {
+    /**
+     * Compose Multiplatform puts a screen of ours in a wrapper that calls itself one element to a screen reader, without
+     * words, and everything inside is then out of VoiceOver's reach: the chat, the bar, the call. A wrapper that holds
+     * nothing but our view, and says nothing of its own, isn't an element.
+     */
+    func graineOpensItsWrapper() {
+        guard let wrapper = superview, wrapper.isAccessibilityElement, wrapper.subviews == [self], (wrapper.accessibilityLabel ?? "").isEmpty else { return }
+        wrapper.isAccessibilityElement = false
     }
 }
 #endif

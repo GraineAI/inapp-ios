@@ -5,8 +5,9 @@ import Testing
 /*
  * 0.16.0, THE GUIDE IN AN APP (contract page-guide/1 §10): its actions run on a screen in memory — the marks, a clock
  * that moves only when told, and a record of what the guide did — in the website's order: found, refused or not,
- * asked of the app's veto, then shown and done, and always answered once. The words themselves are the contract's
- * (AppGuideContractTests); these are the moves between them.
+ * asked of the app's veto, then shown and done, and always answered once; after a tap with the screen read back, and
+ * sent to the agent before the answer. The words themselves are the contract's (AppGuideContractTests); these are the
+ * moves between them.
  */
 
 /// A screen in memory for the guide.
@@ -16,7 +17,19 @@ final class FakeGuideScreen: AppGuideScreen {
     var scrolled: Double?
     var touches = 0
     var reduced = false
-    var screenName: String? = "checkout"
+    /// The screen the app reported; nil: none.
+    var screenNow: GraineScreen? = GraineScreen(screen: "checkout")
+    /// Another screen is on its way in.
+    var arriving = false
+    /// A typed chat, not a call.
+    var typedChat = false
+    /// What the app does when it is tapped.
+    var tapping: (() -> Void)?
+    /// What went to the agent, in order: a screen it hadn't been sent, and each answer.
+    var sent: [String] = []
+    private var sentAs: (screen: GraineScreen?, targets: [AppGuide.Target])?
+    /// How long each thing shown was asked to stay, in order.
+    private(set) var stayed: [AppGuide.Shows] = []
     /// Nil: no veto, a yes. One that answers later — or never — tests the two seconds.
     var veto: ((GraineGuideAction, @escaping (Bool) -> Void) -> Void)?
     private(set) var vetoAsked: [GraineGuideAction] = []
@@ -68,7 +81,12 @@ final class FakeGuideScreen: AppGuideScreen {
     private(set) var answersBegun = 0
     func guideAnswerBegins() { answersBegun += 1 }
     func guideStepAside(for action: String) { asides.append(action) }
-    func guideBringIntoView(_ id: Int, done: @escaping () -> Void) { guideAfter(0, done) }
+    /// The elements a chat beside the app may fold away for, as they were brought into view.
+    private(set) var uncovered: [Int] = []
+    func guideBringIntoView(_ id: Int, uncovered: Bool, done: @escaping () -> Void) {
+        if uncovered { self.uncovered.append(id) }
+        guideAfter(0, done)
+    }
 
     var guideList: AppGuide.Rect? { list }
 
@@ -97,19 +115,22 @@ final class FakeGuideScreen: AppGuideScreen {
         }
     }
 
-    func guideHighlight(_ id: Int, note: String) {
+    func guideHighlight(_ id: Int, note: String, shows: AppGuide.Shows) {
         highlights.append(id)
         notes.append(note)
+        stayed.append(shows)
     }
 
-    func guideRest() {
+    func guideRest(_ shows: AppGuide.Shows) {
         rests += 1
+        stayed.append(shows)
         afterRest?()
     }
 
     func guideTap(_ id: Int) -> Bool {
         guard index(id) != nil else { return false }
         tapped.append(id)
+        tapping?()
         return true
     }
 
@@ -151,7 +172,25 @@ final class FakeGuideScreen: AppGuideScreen {
         veto(action, done)
     }
 
-    var guideScreenName: String? { screenName }
+    var guideScreen: GraineScreen? { screenNow }
+    var guideArriving: Bool { arriving }
+    var guideTyped: Bool { typedChat }
+
+    /// The SDK's own way of sending it, when a test runs the guide inside one.
+    var sending: (() -> Void)?
+
+    func guideSendScreen() {
+        sending?()
+        if let last = sentAs, last.screen == screenNow, String(describing: last.targets) == String(describing: targets) { return }
+        sentAs = (screenNow, targets)
+        sent.append("the screen \(screenNow?.screen ?? "nobody named")")
+    }
+
+    /// The conversation is on: the agent has this screen.
+    func begin() {
+        guideSendScreen()
+        sent = []
+    }
 
     func guideAfter(_ ms: Double, _ block: @escaping () -> Void) {
         seq += 1
@@ -203,7 +242,10 @@ private func sizes(_ id: Int, y: Double = 300) -> AppGuide.Target {
     private func answers(_ screen: FakeGuideScreen, _ name: String, _ args: [String: Any], allow: AppGuide.Allow = .all) -> [GraineActionResult] {
         let runner = AppGuideRunner(screen: screen, allow: allow)
         var got: [GraineActionResult] = []
-        runner.run(name, args) { got.append($0) }
+        runner.run(name, args) {
+            got.append($0)
+            screen.sent.append($0.message)
+        }
         withExtendedLifetime(runner) { screen.run() }
         return got
     }
@@ -225,7 +267,7 @@ private func sizes(_ id: Int, y: Double = 300) -> AppGuide.Target {
         #expect(r.data["ref"] as? String == "e1" && r.data["name"] as? String == "Continue")
         #expect(screen.vetoAsked.map(\.name) == ["page_click"] && screen.vetoAsked.first?.target == "Continue")
         #expect(screen.vetoAsked.first?.screen == "checkout", "the veto hears the screen the app set")
-        #expect(screen.asides == ["page_click"], "the chat steps aside once it is allowed")
+        #expect(screen.asides == ["page_click"] && screen.uncovered == [1], "the chat steps aside once it is allowed, wherever it stands")
         #expect(screen.shows.count == 1 && screen.shows[0].doing == .tap && screen.shows[0].press)
         #expect(screen.tapped == [1])
         #expect(screen.rests == 1, "the buddy rests on what it did")
@@ -438,7 +480,7 @@ private func sizes(_ id: Int, y: Double = 300) -> AppGuide.Target {
         let screen = FakeGuideScreen([total])
         let r = try answer(screen, "page_read", ["ref": "e1"])
         #expect(r.status == .ok && r.data["text"] as? String == "₹1,240")
-        #expect(screen.asides.isEmpty, "page_read shows the person nothing")
+        #expect(screen.asides.isEmpty && screen.uncovered.isEmpty, "page_read shows the person nothing")
     }
 
     @Test func highlightAndScrollNeedNoFlight() throws {
@@ -675,6 +717,206 @@ private func sizes(_ id: Int, y: Double = 300) -> AppGuide.Target {
         let r = try answer(screen, "page_steps", ["steps": nine])
         #expect(r.status == .refused && screen.shows.isEmpty)
     }
+
+    // MARK: The screen, read back
+
+    /// The ring's way to the element: the tap comes at its end.
+    private let toTheTap = 600.0
+
+    /// The tap opens another screen: one is on its way in, and there `ms` after the tap.
+    private func opens(_ next: GraineScreen, in ms: Double, on screen: FakeGuideScreen) {
+        screen.tapping = { [unowned screen] in
+            screen.guideAfter(30) { screen.arriving = true }
+            screen.guideAfter(ms) {
+                screen.arriving = false
+                screen.screenNow = next
+                screen.targets = [button(20, "Pay now", y: 700)]
+            }
+        }
+    }
+
+    /// An action of a runner that goes on, on a clock the test moves: what it answers, as it answers.
+    private final class Asked {
+        let screen: FakeGuideScreen
+        private(set) var runner: AppGuideRunner?
+        private(set) var got: [GraineActionResult] = []
+
+        init(_ screen: FakeGuideScreen) {
+            self.screen = screen
+            runner = AppGuideRunner(screen: screen, allow: .all)
+        }
+
+        func ask(_ name: String, _ args: [String: Any]) {
+            runner?.run(name, args) { [self] r in
+                got.append(r)
+                screen.sent.append(r.message)
+            }
+        }
+
+        func letGo() { runner = nil }
+    }
+
+    @Test func aTapThatOpensAScreenIsAnsweredOnceThatIsThere() throws {
+        let screen = FakeGuideScreen([button(1, "Continue")])
+        screen.begin()
+        opens(GraineScreen(screen: "payment", title: "Pay ₹499"), in: 400, on: screen)
+        let asked = Asked(screen)
+        asked.ask("page_click", ["ref": "e1"])
+        // The next screen is seen at the first look after it came up, and has to rest from there.
+        screen.run(for: toTheTap + 400 + AppGuide.ReadBack.stillMs - 1)
+        #expect(screen.tapped == [1] && asked.got.isEmpty, "not before it is there, and at rest")
+        screen.run(for: AppGuide.ReadBack.lookMs)
+        let r = try #require(asked.got.first)
+        #expect(r.status == .ok && r.message == "Tapped “Continue”. The screen is now “Pay ₹499”.")
+        #expect(r.data as? [String: String] == ["ref": "e1", "name": "Continue", "screen": "payment"])
+        #expect(screen.sent == ["the screen payment", r.message], "the agent has the screen before the answer")
+        screen.run()
+        #expect(asked.got.count == 1)
+    }
+
+    @Test func aTapThatChangesNothingIsAnsweredAMomentLaterAndNamesNoScreen() {
+        let screen = FakeGuideScreen([button(1, "Continue")])
+        screen.begin()
+        let asked = Asked(screen)
+        asked.ask("page_click", ["ref": "e1"])
+        screen.run(for: toTheTap + AppGuide.ReadBack.stillMs - 1)
+        #expect(asked.got.isEmpty)
+        screen.run(for: 1)
+        #expect(asked.got.map(\.message) == ["Tapped “Continue”."])
+        #expect(screen.sent == ["Tapped “Continue”."], "nothing new to send")
+    }
+
+    @Test func whatATapChangedOnItsOwnScreenIsSentBeforeTheAnswer() throws {
+        let screen = FakeGuideScreen([button(1, "Continue"), alerts(2)])
+        screen.begin()
+        screen.tapping = { [unowned screen] in screen.guideAfter(60) { screen.targets[1].on = true } }
+        #expect(try answer(screen, "page_click", ["ref": "e1"]).message == "Tapped “Continue”.")
+        #expect(screen.sent == ["the screen checkout", "Tapped “Continue”."])
+    }
+
+    @Test func aScreenThatNeverRestsIsAnsweredWithinASecond() {
+        var left = AppGuide.Target(id: 2, name: "Seconds left", role: .region, frame: frame(100), text: "0")
+        left.readable = true
+        let screen = FakeGuideScreen([button(1, "Continue"), left])
+        var n = 0
+        func tick() {
+            n += 1
+            screen.targets[1].text = "\(n)"
+            screen.guideAfter(50) { tick() }
+        }
+        screen.tapping = { tick() }
+        let asked = Asked(screen)
+        asked.ask("page_click", ["ref": "e1"])
+        screen.run(for: toTheTap + AppGuide.ReadBack.mostMs - 1)
+        #expect(asked.got.isEmpty)
+        screen.run(for: 1)
+        #expect(asked.got.map(\.message) == ["Tapped “Continue”."])
+        // So is one still on its way in: a tap that hands the person to another app, say.
+        screen.tapping = { [unowned screen] in screen.arriving = true }
+        asked.ask("page_click", ["ref": "e1"])
+        screen.run(for: toTheTap + AppGuide.ReadBack.mostMs)
+        #expect(asked.got.count == 2 && asked.got.last?.status == .ok)
+    }
+
+    @Test func anAppThatReportsNoScreenHasItsMarksReadBack() {
+        let screen = FakeGuideScreen([button(1, "Continue"), alerts(2)])
+        screen.screenNow = nil
+        screen.begin()
+        screen.tapping = { [unowned screen] in screen.guideAfter(60) { screen.targets[1].on = true } }
+        let asked = Asked(screen)
+        asked.ask("page_click", ["ref": "e1"])
+        screen.run(for: toTheTap + 60)
+        #expect(asked.got.isEmpty)
+        screen.run()
+        #expect(asked.got.map(\.message) == ["Tapped “Continue”."], "no name to give")
+        #expect(asked.got.first?.data as? [String: String] == ["ref": "e1", "name": "Continue"])
+        #expect(screen.sent == ["the screen nobody named", "Tapped “Continue”."], "what it changed is there first")
+    }
+
+    @Test func nothingIsReadBackAfterAnythingButATapOrAnOpenedScreen() {
+        var off = button(2, "Submit")
+        off.disabled = true
+        let screen = FakeGuideScreen([button(1, "Continue"), off])
+        let asked = Asked(screen)
+        asked.ask("page_point", ["ref": "e1"])
+        screen.run(for: toTheTap)
+        #expect(asked.got.map(\.message) == ["Pointing at “Continue”."])
+        asked.ask("page_click", ["ref": "e2"])
+        #expect(asked.got.last?.status == .refused, "not a tap that ran: at once")
+    }
+
+    @Test func theScreenThePersonMovedOnToIsNamedByAnyAnswer() {
+        let screen = FakeGuideScreen([button(1, "Continue")])
+        screen.begin()
+        let asked = Asked(screen)
+        asked.ask("page_point", ["ref": "e1"])
+        screen.run(for: 300)
+        screen.screenNow = GraineScreen(screen: "help")
+        screen.run(for: 300)
+        #expect(asked.got.last?.message == "Pointing at “Continue”. The screen is now “help”.")
+        screen.screenNow = GraineScreen(screen: "help", title: "Help centre")
+        asked.ask("page_click", ["ref": "e99"])
+        #expect(asked.got.last?.message == "There is no “e99” on this screen.", "one that was there when it was asked isn't news")
+        #expect(screen.sent == ["the screen help", asked.got[0].message, "the screen help", asked.got[1].message])
+    }
+
+    @Test func aScreenTheRouterOpensIsReadBack() throws {
+        let screen = FakeGuideScreen([button(1, "Settings", route: "/settings")])
+        screen.begin()
+        screen.router = { [unowned screen] _ in
+            screen.guideAfter(80) { screen.screenNow = GraineScreen(screen: "settings", title: "Settings") }
+            return true
+        }
+        let r = try answer(screen, "page_navigate", ["to": "/settings"])
+        #expect(r.message == "Opened “/settings”. The screen is now “Settings”.")
+        #expect(r.data as? [String: String] == ["to": "/settings", "screen": "settings"])
+        #expect(screen.sent == ["the screen settings", r.message])
+    }
+
+    @Test func severalStepsReadTheScreenBackOnce() throws {
+        let screen = FakeGuideScreen([button(1, "Continue"), field(2, "Your name")])
+        screen.begin()
+        opens(GraineScreen(screen: "payment", title: "Payment"), in: 300, on: screen)
+        let r = try answer(screen, "page_steps", ["steps": [
+            ["action": "fill", "ref": "e2", "value": "Riya"],
+            ["action": "click", "ref": "e1"],
+        ]])
+        #expect(r.message == "Did all 2 steps. Typed into “Your name”. Tapped “Continue”. The screen is now “Payment”.")
+        #expect(screen.sent == ["the screen payment", r.message])
+    }
+
+    @Test func goingOffWhileTheScreenIsReadBackAnswersWhatWasDone() {
+        let screen = FakeGuideScreen([button(1, "Continue")])
+        opens(GraineScreen(screen: "payment", title: "Payment"), in: 100, on: screen)
+        let asked = Asked(screen)
+        asked.ask("page_click", ["ref": "e1"])
+        screen.run(for: toTheTap + 110)
+        #expect(asked.got.isEmpty)
+        asked.letGo()
+        screen.run()
+        #expect(asked.got.map(\.message) == ["Tapped “Continue”. The screen is now “Payment”."])
+    }
+
+    // MARK: What stays to be read beside a typed answer
+
+    @Test func inATypedConversationWhatWasShownStays() throws {
+        let screen = FakeGuideScreen([button(1, "Continue"), field(2, "Your name"), alerts(3)])
+        screen.typedChat = true
+        for (name, args) in [
+            ("page_point", ["ref": "e1"]), ("page_highlight", ["ref": "e1", "note": "Free above ₹999"]), ("page_read", ["ref": "e1"]),
+            ("page_click", ["ref": "e1"]), ("page_fill", ["ref": "e2", "value": "Riya"]), ("page_select", ["ref": "e3", "option": "on"]),
+        ] {
+            #expect(try answer(screen, name, args).status == .ok, "\(name)")
+        }
+        let stay = AppGuide.Motion.stayMs, rest = AppGuide.Motion.restMs
+        #expect(screen.stayed.map(\.stayMs) == [stay, stay, 0, 0, 0, 0])
+        #expect(screen.stayed.map(\.ms) == [rest, AppGuide.highlightMs("Free above ₹999"), rest, rest, rest, rest], "each its own time first")
+        // On a call the agent's voice goes with it: nothing stays.
+        screen.typedChat = false
+        _ = try answer(screen, "page_point", ["ref": "e1"])
+        _ = try answer(screen, "page_highlight", ["ref": "e1"])
+        #expect(screen.stayed.suffix(2).map(\.stayMs) == [0, 0])
+    }
 }
 
 // MARK: - In the SDK: the dashboard's switch, the context, the actions
@@ -772,6 +1014,88 @@ private func sizes(_ id: Int, y: Double = 300) -> AppGuide.Target {
         #expect(((last["page"] as? [String: Any])?["elements"] as? [Any])?.count == 2)
     }
 
+    private func elements(_ frame: [String: Any]?) -> Int? {
+        (((frame?["context"] as? [String: Any])?["page"] as? [String: Any])?["elements"] as? [Any])?.count
+    }
+
+    /// Until the 400 ms after the last frame have gone by with nothing waiting for its turn: the next change goes at once.
+    private func quiet(_ graine: GraineInApp) async throws {
+        var frames = 0, before = -1
+        let stop = graine.onContext { _ in frames += 1 }
+        defer { stop() }
+        while frames != before {
+            before = frames
+            try await Task.sleep(nanoseconds: 600_000_000)
+        }
+    }
+
+    @Test func beforeAnAnswerTheScreenGoesAtOnceAndOnlyWhenTheAgentHasNotSeenIt() async throws {
+        let screen = FakeGuideScreen([button(1, "Continue")])
+        let rig = rig(screen)
+        defer { rig.sandbox.clean() }
+        rig.session(["appGuide": appGuide])
+        // The guide coming on sends the marks.
+        try await quiet(rig.graine)
+        var frames: [[String: Any]] = []
+        let stop = rig.graine.onContext { frames.append($0) }
+        defer { stop() }
+        rig.graine.setScreen(GraineScreen(screen: "signup"))
+        #expect(frames.count == 1)
+        rig.graine.sendScreenNow()
+        #expect(frames.count == 1, "it has this one")
+        // Another within 400 ms waits for its turn, and goes now.
+        rig.graine.setScreen(GraineScreen(screen: "payment"))
+        #expect(frames.count == 1)
+        rig.graine.sendScreenNow()
+        #expect(frames.count == 2 && (frames.last?["context"] as? [String: Any])?["screen"] as? String == "payment")
+        // A mark nobody has told us of yet.
+        screen.targets.append(field(2, "Your name"))
+        rig.graine.sendScreenNow()
+        #expect(frames.count == 3 && elements(frames.last) == 2)
+        rig.graine.sendScreenNow()
+        #expect(frames.count == 3)
+        // Sent early, it isn't sent again when its turn comes; what changes after it is.
+        try await Task.sleep(nanoseconds: 600_000_000)
+        #expect(frames.count == 3)
+        rig.graine.setScreen(GraineScreen(screen: "done"))
+        #expect(frames.count == 4, "the pace is free again: at once")
+    }
+
+    @Test func inAChatTheScreenATapOpenedGoesBeforeTheAnswer() async throws {
+        let screen = FakeGuideScreen([button(1, "Continue")])
+        let rig = rig(screen)
+        defer { rig.sandbox.clean() }
+        let graine = rig.graine
+        screen.sending = { [weak graine] in graine?.sendScreenNow() }
+        rig.session(["appGuide": appGuide])
+        graine.setScreen(GraineScreen(screen: "checkout"))
+        graine.chat.shown(true)
+        let socket = try #require(rig.network.socket)
+        socket.open()
+        socket.frame(welcome)
+        #expect(graine.guideTyped)
+        try await quiet(graine)
+        socket.clearSent()
+        // The app says "loading", then the screen: the second waits for its turn while the answer is on its way.
+        screen.tapping = { [unowned screen] in
+            for next in [GraineScreen(screen: "loading"), GraineScreen(screen: "payment", title: "Pay ₹499")] {
+                graine.setScreen(next)
+                screen.screenNow = next
+            }
+        }
+        socket.frame(["type": "app_action", "action": ["action_id": "g1", "name": "page_click", "arguments": ["ref": "e1"]]])
+        for _ in 0..<50 where !socket.sentTypes.contains("app_action_result") {
+            await Task.yield()
+            screen.run()
+        }
+        #expect(socket.sentTypes == ["app_context", "app_context", "app_action_result"])
+        let seen = try #require(socket.sentFrames.dropLast().last?["context"] as? [String: Any])
+        #expect(seen["screen"] as? String == "payment")
+        let answer = try #require(socket.sentFrames.last)
+        #expect(answer["message"] as? String == "Tapped “Continue”. The screen is now “Pay ₹499”.")
+        #expect((answer["data"] as? [String: Any])?["screen"] as? String == "payment")
+    }
+
     @Test func offInTheDashboardOrTheAppRegistersNothing() throws {
         let screen = FakeGuideScreen([button(1, "Continue")])
         let off = rig(screen)
@@ -852,6 +1176,19 @@ private let welcome: [String: Any] = ["type": "text", "data": "<beginning_of_str
         #expect(rig.graine.chat.guideAside, "something new from the person: the next answer may fold it again")
     }
 
+    @Test func theAppsOwnOpenBringsItBackAndItStaysLikeATapDoes() throws {
+        let rig = PlatformRig()
+        defer { rig.sandbox.clean() }
+        _ = try onScreen(rig)
+        rig.graine.chat.guideStepAside()
+        follow(rig)
+        rig.graine.chat.open()
+        #expect(!rig.graine.chat.guideAside)
+        follow(rig)
+        rig.graine.chat.guideStepAside()
+        #expect(!rig.graine.chat.guideAside, "asked for during this answer: it stays")
+    }
+
     @Test func onlyTheBarsChatFolds() throws {
         let rig = PlatformRig()
         defer { rig.sandbox.clean() }
@@ -860,6 +1197,20 @@ private let welcome: [String: Any] = ["type": "text", "data": "<beginning_of_str
         rig.graine.chat.guideStepAside()
         #expect(!rig.graine.chat.guideAside, "a chat in the app's own screen hears onStepAside instead")
     }
+
+    #if os(iOS)
+    @Test func aChatThatCoversTheAppFoldsAtAnyWidth() throws {
+        let rig = PlatformRig()
+        defer { rig.sandbox.clean() }
+        _ = try onScreen(rig)
+        // No window here: as wide as an iPad's, for all the stage knows.
+        _ = GraineGuideStage.shared.stepAside(rig.graine, asked: false)
+        #expect(!rig.graine.chat.guideAside, "a window or a panel stands beside the app")
+        rig.graine.chat.barCovers = true
+        _ = GraineGuideStage.shared.stepAside(rig.graine, asked: false)
+        #expect(rig.graine.chat.guideAside)
+    }
+    #endif
 
     @Test func foldedAwayTheConversationIsKeptThirtySecondsPastTheGuidesLastAction() throws {
         let rig = PlatformRig()

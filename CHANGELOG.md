@@ -1,3 +1,28 @@
+## 0.16.4
+
+- **In a typed chat, the guide's answer stays in sight.** The ring stays on what the agent points at until the person
+  touches the screen, writes again or is shown something else, for up to 30 seconds. While the chat is folded back to the
+  bar, the agent's words stand on a card above it. A tap on the card brings the chat back, and the card gives way when it
+  would cover what is ringed.
+- **After a tap, the agent is told which screen opened.** The guide waits for the next screen to be there and sends what
+  it shows before the agent speaks again, so your agent says something is in the basket when the basket shows it. Call
+  `setScreen` with a title on each of your screens, and the agent hears that name too.
+- **What the guide shows comes out from behind the voice bar.** When your list runs on under the bar, or under the agent's
+  words above it, the guide scrolls the element clear of both before it rings it.
+- **On an iPad, the chat steps aside when it is in the way.** One that fills the screen folds back to the bar while the
+  guide shows something, as on an iPhone. One that stands beside your app folds only when it, or the keyboard, covers
+  what the guide is about to show.
+- **Fixed: the guide scrolls your app's list while a big chat is open.** With the chat as a sheet or a full screen, or
+  beside your app on an iPad, it could not.
+- **Fixed: a large or full-screen chat keeps its header in sight while the person types**, with the message field right
+  above the keyboard.
+- **Fixed: VoiceOver reads the whole chat in a sheet, a panel and a full screen**: the title, the messages, the field and
+  every button. Before, it reached only Send.
+- **The voice bar as a view controller** (`GraineObjC`) opens a large or full-screen chat over the whole app, whatever the
+  size of the view it is in. `voiceBarViewController(name:onReach:onClose:)` is new: it says how much room the bar takes,
+  for a layout that draws the bar only inside the room it gives.
+- There is nothing to change in your app. Update `GraineInAppRTC` beside `GraineInApp`, both to 0.16.4.
+
 ## 0.16.3
 
 - **The same library as 0.16.2, with the new number.** Every Graine library has the same version, and this one changes how

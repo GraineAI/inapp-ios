@@ -106,7 +106,7 @@ import Testing
             "reachMs": n.reachMs, "reachFrom": n.reachFrom, "labelPopMs": n.labelPopMs, "labelCharMs": Double(n.labelCharMs),
             "labelWordsMs": Double(n.labelWordsMs), "labelFrom": n.labelFrom, "labelNameMax": Double(n.labelNameMax), "edge": n.edge,
             "pressMs": n.pressMs, "pressSize": n.pressSize, "pressFrom": n.pressFrom, "pressTo": n.pressTo,
-            "restMs": n.restMs, "fadeMs": n.fadeMs, "highlightMs": n.highlightMs, "noteWide": n.noteWide, "noteGap": n.noteGap,
+            "restMs": n.restMs, "fadeMs": n.fadeMs, "highlightMs": n.highlightMs, "stayMs": n.stayMs, "noteWide": n.noteWide, "noteGap": n.noteGap,
             "noteReadMs": n.noteReadMs, "noteCharMs": n.noteCharMs, "typeTickMs": Double(n.typeTickMs),
             "typeAllMs": Double(n.typeAllMs), "settleMs": n.settleMs,
         ])
@@ -198,6 +198,70 @@ import Testing
                                         side: try #require((c["side"] as? NSNumber)?.intValue), taken: { taken })
             #expect(at.side == (out["side"] as? NSNumber)?.intValue, "\(name): side \(at.side)")
             #expect(Self.near(at.x, out["x"]) && Self.near(at.y, out["y"]), "\(name): \(at.x), \(at.y)")
+        }
+    }
+
+    @Test func whatWasShownStaysAsLongAsTheContractSays() throws {
+        for c in try Self.list(try Self.section("motion"), "shows") {
+            let name = try #require(c["name"] as? String), note = try #require(c["note"] as? String), typed = try #require(c["typed"] as? Bool)
+            let out = try #require(c["out"] as? [String: Any])
+            let got = AppGuide.showsFor(name, note, typed: typed)
+            #expect(Self.near(got.ms, out["ms"]) && Self.near(got.stayMs, out["stayMs"]), "\(name) “\(note)” typed=\(typed): \(got)")
+        }
+    }
+
+    // MARK: the chat, folded away
+
+    @Test func theFoldedChatsWordsAreTheContracts() throws {
+        for c in try Self.list(try Self.section("text"), "folded") {
+            let name = c["name"] as? String ?? "?"
+            let turns = try #require(c["turns"] as? [[String: Any]]).enumerated().map { i, t -> GraineChatTurn in
+                #expect(Set(t.keys).isSubset(of: ["role", "text", "live", "restored", "channel"]), "\(name): a turn says what this test does not read")
+                return GraineChatTurn(
+                    id: "t\(i)", role: try #require(t["role"] as? String) == "agent" ? .agent : .customer, text: try #require(t["text"] as? String),
+                    live: t["live"] as? Bool ?? false, delivery: .sent, at: Date(timeIntervalSince1970: 0), proactive: false,
+                    restored: t["restored"] as? Bool ?? false, channel: t["channel"] as? String == "voice" ? .voice : .chat
+                )
+            }
+            let out = JSON.unwrap(c["out"]) as? [String: Any]
+            let expected = try out.map { AppGuide.FoldedWords(text: try #require($0["text"] as? String), live: try #require($0["live"] as? Bool)) }
+            #expect(AppGuide.foldedWords(turns) == expected, "\(name)")
+        }
+    }
+
+    // MARK: the screen, read back
+
+    private static func screen(_ raw: Any?) -> GraineScreen? {
+        guard let o = JSON.unwrap(raw) as? [String: Any], let name = o["screen"] as? String else { return nil }
+        return GraineScreen(screen: name, title: o["title"] as? String)
+    }
+
+    @Test func theScreenIsReadBackAsTheContractSays() throws {
+        let s = try Self.section("screen")
+        let n = AppGuide.ReadBack.self
+        try Self.numbers(s, are: ["lookMs": n.lookMs, "stillMs": n.stillMs, "mostMs": n.mostMs, "answerMs": n.answerMs])
+        #expect(n.answerMs + 100 <= Double(CallWire.actionAnswerMs), "before the conversation answers in its place that it did not finish")
+        #expect(AppGuide.Steps.guardMs + n.stillMs <= n.answerMs, "the longest steps still have their screen read back")
+        for c in try Self.list(s, "reads") {
+            let name = try #require(c["name"] as? String), r = Self.result(try #require(c["r"] as? [String: Any]))
+            #expect(AppGuide.readsScreenBack(name, r) == c["out"] as? Bool, "\(name): \(r.message)")
+        }
+        for c in try Self.list(s, "lookMs") {
+            let since = try #require((c["since"] as? NSNumber)?.doubleValue)
+            #expect(Self.near(AppGuide.screenLookMs(sinceRequest: since), c["out"]), "after \(since)")
+        }
+        for c in try Self.list(s, "rests") {
+            var rest = AppGuide.ScreenRest<String>(mostMs: (JSON.unwrap(c["most"]) as? NSNumber)?.doubleValue ?? n.mostMs)
+            let looks = try #require(c["looks"] as? [[String: Any]])
+            let at = try looks.firstIndex { look in
+                rest.look(at: try #require((look["at"] as? NSNumber)?.doubleValue), try #require(look["seen"] as? String),
+                          moving: try #require(look["moving"] as? Bool))
+            }
+            #expect(at ?? -1 == (c["out"] as? NSNumber)?.intValue, "at rest: \(c["name"] ?? "?")")
+        }
+        for c in try Self.list(s, "answers") {
+            let r = AppGuide.withScreen(Self.result(try #require(c["r"] as? [String: Any])), was: Self.screen(c["was"]), now: Self.screen(c["now"]))
+            #expect(Self.same(Self.answer(r), c["out"]), "the screen named: \(c["name"] ?? "?")\n\(JSON.canonical(Self.answer(r)))")
         }
     }
 
@@ -404,6 +468,28 @@ import Testing
             let d = try #require((c["direction"] as? String).flatMap(AppGuide.ScrollDirection.init(rawValue:)))
             let ids = AppGuide.scrollersFor(d, try #require(Self.rect(c["view"])), try Self.list(c, "targets").map { try Self.target($0) })
             #expect(ids == (c["out"] as? [NSNumber])?.map(\.intValue), "\(d)")
+        }
+    }
+
+    @Test func whatIsBehindTheBarIsScrolledClearAlike() throws {
+        let a = try Self.section("actions")
+        let clear = try #require(a["clearConstants"] as? [String: Any])
+        let mine = ["words": AppGuide.Clear.words, "gap": AppGuide.Clear.gap]
+        #expect(Set(clear.keys) == Set(mine.keys))
+        for (k, v) in mine { #expect(Self.near(v, clear[k]), "\(k)") }
+        for c in try Self.list(a, "clear") {
+            let bars = try #require(c["bars"] as? [Any]).map { try #require(Self.rect($0)) }
+            let by = AppGuide.clearBy(try #require(Self.rect(c["frame"])), try #require(Self.rect(c["list"])), bars)
+            #expect(Self.near(by, c["out"]), "\(c["frame"] ?? "?") under \(c["bars"] ?? "?"): \(by)")
+        }
+    }
+
+    @Test func aChatOnWhatTheGuideShowsIsKnownAlike() throws {
+        for c in try Self.list(try Self.section("actions"), "chatCovers") {
+            let covers = AppGuide.chatCovers(
+                try #require(Self.rect(c["frame"])), try #require(Self.rect(c["view"])), try #require(Self.rect(c["chat"]))
+            )
+            #expect(covers == (c["out"] as? Bool), "\(c["frame"] ?? "?") under \(c["chat"] ?? "?")")
         }
     }
 

@@ -15,13 +15,28 @@ import UIKit.UIGestureRecognizerSubclass
  */
 
 /// The SDK's own controls on screen — the bar, its chat, the launcher: a touch there is never the person taking over,
-/// and nothing the guide says stands over them.
+/// and nothing the guide says stands over them. `stays`: it stands over the app while the guide shows something, too —
+/// the bar, and what the chat doesn't take along as it folds away. `chat`: the bar's chat, in any of its sizes, which folds
+/// away for what the guide shows, and the keyboard it has up with it. `raised`: how far the keyboard has it up.
 struct GraineGuideOwnRegion: UIViewRepresentable {
-    func makeUIView(context: Context) -> GuideOwnRegionView { GuideOwnRegionView(frame: .zero) }
-    func updateUIView(_ view: GuideOwnRegionView, context: Context) {}
+    var stays = false
+    var chat = false
+    var raised: CGFloat = 0
+
+    func makeUIView(context: Context) -> GuideOwnRegionView {
+        let v = GuideOwnRegionView(frame: .zero)
+        (v.stays, v.chat, v.raised) = (stays, chat, raised)
+        return v
+    }
+
+    func updateUIView(_ view: GuideOwnRegionView, context: Context) { (view.stays, view.chat, view.raised) = (stays, chat, raised) }
 }
 
 final class GuideOwnRegionView: UIView {
+    var stays = false
+    var chat = false
+    var raised: CGFloat = 0
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
@@ -37,6 +52,38 @@ final class GuideOwnRegionView: UIView {
         super.didMoveToWindow()
         GraineGuideStage.shared.own(self)
     }
+}
+
+/// The card with the folded chat's words (`GraineFoldedCard`): where it is, and whether it gives way — what the guide
+/// shows is there. Main thread.
+final class GuideFoldedPlace: ObservableObject {
+    @Published fileprivate(set) var givesWay = false
+    fileprivate weak var view: UIView?
+
+    /// Where a touch is the card's, in its window's points: nowhere while it gives way.
+    var takes: CGRect? { givesWay ? nil : view?.window.flatMap { rect(in: $0) } }
+
+    fileprivate func rect(in w: UIWindow) -> CGRect? {
+        guard let v = view, v.window === w, v.bounds.width > 0, v.bounds.height > 0 else { return nil }
+        return v.convert(v.bounds, to: w)
+    }
+}
+
+/// Behind that card, so the stage knows its place.
+struct GuideFoldedRegion: UIViewRepresentable {
+    let place: GuideFoldedPlace
+
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView(frame: .zero)
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        v.accessibilityElementsHidden = true
+        place.view = v
+        GraineGuideStage.shared.own(place)
+        return v
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {}
 }
 
 /// Watches touches; never one of its own. Recognises alongside everything and fails at once.
@@ -72,6 +119,9 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
     private var hover: UIHoverGestureRecognizer?
     private var buddy: GuideBuddyView?
     private var owners: [Weak<GuideOwnRegionView>] = []
+    /// The cards with a folded chat's words, and the SDK's own controls where they were as the ring was last drawn.
+    private var cards: [Weak<GuideFoldedPlace>] = []
+    private var ownLast: [CGRect] = []
     private var screens: [Weak<GraineGuideScreen>] = []
     /// The iPad's pointer, while it is over the app: the only thing that brings an arrow.
     private var pointer: CGPoint?
@@ -81,6 +131,19 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
     private var actedAt: Int?
     /// The keyboard, while it is up: a note never hides behind it.
     private let keyboard = GraineKeyboardObserver()
+    /// A chat folded away just now: where the bar comes to rest, and whether the chat's keyboard leaves with it.
+    private struct Fold {
+        let to: [CGRect]
+        let at: CFTimeInterval
+        let keyboardLeaves: Bool
+    }
+    private var lastFold: Fold?
+    /// As long as the chat takes to go; and the bar to come down with its keyboard, at most: a sheet goes first.
+    private static let foldTakes = 0.4, comesDownWithin = 1.0
+    /// The ring as it was last drawn.
+    private var ringLast: CGRect?
+    /// How often a mark's own list is asked to go past the bar, at most.
+    private static let goes = 3
     private weak var watchedScroll: UIScrollView?
     private var scrollWatch: NSKeyValueObservation?
     /// The main list as last looked for — a walk of the screen's views, done at most once a second for the snapshot.
@@ -140,6 +203,7 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
             if let old = hover { old.view?.removeGestureRecognizer(old) }
             buddy?.removeFromSuperview()
             buddy = nil
+            makeWay(for: nil)
             let watch = GuideTouchRecognizer()
             watch.onTouch = { [weak self] point in self?.touched(at: point) }
             w.addGestureRecognizer(watch)
@@ -174,17 +238,138 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
         if view.window != nil { owners.append(Weak(value: view)) }
     }
 
-    private func ownRects(_ w: UIWindow) -> [CGRect] {
-        owners.compactMap { weak in
-            guard let v = weak.value, v.window === w, guideVisible(v), v.bounds.width > 0, v.bounds.height > 0 else { return nil }
-            return v.convert(v.bounds, to: w)
+    func own(_ card: GuideFoldedPlace) {
+        cards.removeAll { $0.value == nil || $0.value === card }
+        cards.append(Weak(value: card))
+    }
+
+    /// Where they are — less the card that gives way: its place is the app's again, for what is ringed there and for a
+    /// touch on it.
+    func ownRects(_ w: UIWindow) -> [CGRect] {
+        let hidden = cards.compactMap { c in c.value.flatMap { $0.givesWay ? $0.rect(in: w) : nil } }
+        return owners.flatMap { weak -> [CGRect] in
+            guard let v = weak.value, v.window === w, guideVisible(v), v.bounds.width > 0, v.bounds.height > 0 else { return [] }
+            return hidden.reduce([v.convert(v.bounds, to: w)]) { left, card in left.flatMap { Self.without(card, $0) } }
         }
+    }
+
+    /// What stands over the app while the guide shows something.
+    func standing(in w: UIWindow) -> [CGRect] {
+        if let fold = folding(in: w) { return fold.to }
+        return regions(in: w) { $0.stays }.map(\.at) + chatKeyboard(w)
+    }
+
+    /// The same once the chat has folded away: a component the agent drew on the bar itself, and the bar down on its
+    /// foot where the keyboard leaves with the chat — not where that is the app's, for a field of its own.
+    func rested(in w: UIWindow) -> [CGRect] {
+        let leaves = typedInChat(w)
+        var on: CGFloat?
+        return regions(in: w) { $0.stays && !$0.chat }.sorted { $0.at.maxY > $1.at.maxY }.map { own in
+            let at = own.at.offsetBy(dx: 0, dy: on.map { $0 - own.at.maxY } ?? (leaves ? own.view.raised : 0))
+            on = at.minY - CGFloat(VoiceBar.stackGap)
+            return at
+        }
+    }
+
+    /// The chat has folded away: what stays over the app counts from now on where it comes to rest.
+    func comesToRest(in w: UIWindow) {
+        lastFold = Fold(to: rested(in: w), at: CACurrentMediaTime(), keyboardLeaves: typedInChat(w))
+    }
+
+    /// The fold still under way; nil once the chat is gone and the bar is down.
+    private func folding(in w: UIWindow) -> Fold? {
+        guard let fold = lastFold else { return nil }
+        let since = CACurrentMediaTime() - fold.at
+        if since < Self.foldTakes || since < Self.comesDownWithin && wayDown(fold, in: w) > 1 { return fold }
+        lastFold = nil
+        return nil
+    }
+
+    /// How far the bar still has to come down with the keyboard that leaves.
+    private func wayDown(_ fold: Fold, in w: UIWindow) -> CGFloat {
+        guard fold.keyboardLeaves, let foot = fold.to.first?.maxY else { return 0 }
+        return max(0, foot - (regions(in: w) { $0.stays && !$0.chat }.map(\.at.maxY).max() ?? foot))
+    }
+
+    /// The keyboard while the person types in the chat: over the app with it, and gone with it.
+    private func chatKeyboard(_ w: UIWindow) -> [CGRect] { typedInChat(w) ? [keyboard.frame].compactMap { $0 } : [] }
+
+    private func typedInChat(_ w: UIWindow) -> Bool {
+        guard keyboard.frame != nil, let field = Self.firstResponder(w) else { return false }
+        let at = field.convert(field.bounds, to: w)
+        return isOwn(field, at: CGPoint(x: at.midX, y: at.midY), in: w) { $0.chat }
+    }
+
+    private static func firstResponder(_ v: UIView) -> UIView? {
+        v.isFirstResponder ? v : v.subviews.lazy.compactMap { firstResponder($0) }.first
+    }
+
+    private func regions(in w: UIWindow, _ which: (GuideOwnRegionView) -> Bool) -> [(view: GuideOwnRegionView, at: CGRect)] {
+        owners.compactMap { weak in
+            guard let v = weak.value, which(v), v.window === w, guideVisible(v), v.bounds.width > 0, v.bounds.height > 0 else { return nil }
+            return (v, v.convert(v.bounds, to: w))
+        }
+    }
+
+    /// What is left of a control's place above and under a card across it.
+    static func without(_ card: CGRect, _ r: CGRect) -> [CGRect] {
+        guard r.intersects(card) else { return [r] }
+        return [
+            CGRect(x: r.minX, y: r.minY, width: r.width, height: max(0, card.minY - r.minY)),
+            CGRect(x: r.minX, y: card.maxY, width: r.width, height: max(0, r.maxY - card.maxY)),
+        ].filter { $0.height > 0 }
     }
 
     private func touched(at point: CGPoint) {
         guard let w = window else { return }
         if ownRects(w).contains(where: { $0.contains(point) }) { return }
         touches += 1
+        letGo()
+    }
+
+    /// The card with the folded chat's words never stands on what the guide shows: while it would, or would come down
+    /// over it with the bar, it gives way.
+    func makeWay(for ring: CGRect?) {
+        ringLast = ring
+        for place in cards.compactMap(\.value) {
+            var covers = false
+            if let ring = ring, let w = place.view?.window, var way = place.rect(in: w) {
+                if let fold = folding(in: w) { way.size.height += wayDown(fold, in: w) }
+                covers = way.intersects(ring)
+            }
+            if place.givesWay != covers { place.givesWay = covers }
+        }
+    }
+
+    /// The ring as it was drawn just now; nil as it goes. What the SDK's own controls do meanwhile — the keyboard, the
+    /// card, a component — has the tag and a note look whether their side is still free; past a bar that comes down as
+    /// the chat folds away they keep it, and look once it is there.
+    private func drew(_ ring: CGRect?) {
+        makeWay(for: ring)
+        guard ring != nil, let w = window, folding(in: w) == nil else { return }
+        let own = ownRects(w)
+        if own == ownLast { return }
+        ownLast = own
+        buddy?.chooseAgain()
+    }
+
+    /// Another of the app's screens is on its way in: one is being pushed, presented or left.
+    var arriving: Bool {
+        guard let root = (window ?? Self.frontWindow())?.rootViewController else { return false }
+        return Self.moving(root)
+    }
+
+    static func moving(_ root: UIViewController) -> Bool {
+        var screens = [root]
+        var next = 0
+        while next < screens.count && next < 200 {
+            let vc = screens[next]
+            next += 1
+            if vc.transitionCoordinator != nil { return true }
+            screens.append(contentsOf: vc.children)
+            if let over = vc.presentedViewController, over.presentingViewController === vc { screens.append(over) }
+        }
+        return false
     }
 
     // MARK: What the screen shows
@@ -239,7 +424,7 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
                 let scrolls = s.contentSize.height + inset.top + inset.bottom > s.bounds.height + 1
                 let r = s.convert(s.bounds, to: w).intersection(w.bounds)
                 let mid = CGPoint(x: r.midX, y: r.midY)
-                if scrolls, !r.isNull, r.width > 40, r.height > 40, !own.contains(where: { $0.contains(mid) }), !covered(s, at: r, in: w, own: own) {
+                if scrolls, !r.isNull, r.width > 40, r.height > 40, !isOwn(s, at: mid, in: w), !covered(s, at: r, in: w, own: own) {
                     let area = r.width * r.height
                     if best == nil || area > best!.1 { best = (s, area) }
                 }
@@ -247,6 +432,21 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
             queue.append(contentsOf: v.subviews)
         }
         return best?.0
+    }
+
+    /// A view in one of the SDK's own — the chat's thread, its field: its middle is on that, and it is drawn over it. The
+    /// app's list behind a chat is drawn under it.
+    private func isOwn(_ view: UIView, at mid: CGPoint, in w: UIWindow, _ which: (GuideOwnRegionView) -> Bool = { _ in true }) -> Bool {
+        regions(in: w, which).contains { $0.at.contains(mid) && Self.isOver(view, $0.view) }
+    }
+
+    /// Drawn over another view of the same window: inside it, or in a branch that comes later.
+    static func isOver(_ a: UIView, _ b: UIView) -> Bool {
+        func path(_ v: UIView) -> [UIView] { sequence(first: v, next: \.superview).reversed() }
+        let (mine, other) = (path(a), path(b))
+        guard let fork = zip(mine, other).first(where: { $0 !== $1 }) else { return mine.count > other.count }
+        let beside = fork.0.superview?.subviews ?? []
+        return (beside.firstIndex(of: fork.0) ?? 0) > (beside.firstIndex(of: fork.1) ?? 0)
     }
 
     /// Something lies over the whole of this list — a dialog drawn in the screen's own window: a touch high, midway and
@@ -315,24 +515,65 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(reduced ? 50 : 400)) { done(true) }
     }
 
-    /// The element brought into view; `done` once it is still.
-    func bringIntoView(_ id: Int, done: @escaping () -> Void) {
+    /// The element brought into view; with `uncovered`, in sight: a chat beside the app that stands on it there, or has its
+    /// keyboard there, folds away as a phone's does, and it comes into view once more. `done` once it is still.
+    func bringIntoView(_ id: Int, _ graine: GraineInApp?, uncovered: Bool, done: @escaping () -> Void) {
+        bringIntoView(id) { [weak self] in
+            guard uncovered, let self = self, self.uncover(id, graine) else { return done() }
+            self.bringIntoView(id, done: done)
+        }
+    }
+
+    /// Clear of the bar over its list, too, when the list can go that far.
+    private func bringIntoView(_ id: Int, done: @escaping () -> Void) {
         guard let w = attach(), let entry = GuideRegistry.shared.entry(id) else { return DispatchQueue.main.async(execute: done) }
         let was = entry.place(in: w)
         guard entry.scrollIntoView(animated: !UIAccessibility.isReduceMotionEnabled) else { return DispatchQueue.main.async(execute: done) }
-        whenStill(id, from: was, done: done)
+        whenStill(id, in: w, from: was) { [weak self] in
+            guard let self = self, let w = self.window else { return done() }
+            self.goPastTheBar(id, in: w, done: done)
+        }
+    }
+
+    /// A mark that moves its list itself (Compose's) came to stand behind the bar: its list goes on, a second at most.
+    /// A view's own lists went past it already, as far as they could.
+    func goPastTheBar(_ id: Int, in w: UIWindow, done: @escaping () -> Void) {
+        goPastTheBar(id, in: w, go: 1, until: CACurrentMediaTime() + 1, done: done)
+    }
+
+    /// While such a list is on its own way to the mark it takes no step of ours, and setting off on it, it cuts ours
+    /// short: gone less far than asked, it is asked again once the mark is still. No farther then either: its end.
+    private func goPastTheBar(_ id: Int, in w: UIWindow, go: Int, until: CFTimeInterval, done: @escaping () -> Void) {
+        guard let entry = GuideRegistry.shared.entry(id), let f = entry.place(in: w), entry.target(in: w)?.scrolls == true else { return done() }
+        let safe = w.safeAreaInsets
+        let screen = w.bounds.inset(by: UIEdgeInsets(top: safe.top, left: 0, bottom: safe.bottom, right: 0))
+        let past = AppGuide.clearBy(f, AppGuide.Rect(screen), standing(in: w).map { AppGuide.Rect($0) })
+        let left = until - CACurrentMediaTime()
+        if past == 0 || left <= 0 { return done() }
+        var over = false
+        func once(_ went: Double?) {
+            if over { return }
+            over = true
+            guard let went = went, abs(went) < abs(past) - 1, go == 1 || went != 0, go < Self.goes else { return done() }
+            whenStill(id, in: w, from: entry.place(in: w), looks: max(1, Int((until - CACurrentMediaTime()) * 20))) { [weak self] in
+                guard let self = self else { return done() }
+                self.goPastTheBar(id, in: w, go: go + 1, until: until, done: done)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + left) { once(nil) }
+        entry.scroll(by: past) { once($0) }
     }
 
     /// Looks every 50 ms where the element is: the same place three times in a row once it moved — twice when it never
-    /// did, being in view already — or a second gone.
-    private func whenStill(_ id: Int, from was: AppGuide.Rect?, done: @escaping () -> Void) {
+    /// did, being in view already — or so many looks gone: a second.
+    private func whenStill(_ id: Int, in w: UIWindow, from was: AppGuide.Rect?, looks most: Int = 20, done: @escaping () -> Void) {
         var last = was
         var moved = false
         var still = 0
         var looks = 0
         func look() {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
-                guard let self = self, let w = self.window else { return done() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak w] in
+                guard let w = w else { return done() }
                 let now = GuideRegistry.shared.entry(id)?.place(in: w)
                 looks += 1
                 if now == last {
@@ -342,7 +583,7 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
                     moved = true
                     still = 0
                 }
-                if still >= (moved ? 3 : 2) || looks >= 20 { return done() }
+                if still >= (moved ? 3 : 2) || looks >= most { return done() }
                 look()
             }
         }
@@ -358,6 +599,7 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
         } else {
             b = GuideBuddyView(frame: w.bounds)
             b.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            b.drew = { [weak self] ring in self?.drew(ring) }
             w.addSubview(b)
             buddy = b
         }
@@ -415,11 +657,11 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
         }
     }
 
-    /// A ring around the element, its note beside it, for as long as reading that takes.
-    func highlight(_ id: Int, note: String, guide: String, color: UIColor) {
+    /// A ring around the element, its note beside it, for as long as `shows` says.
+    func highlight(_ id: Int, note: String, shows: AppGuide.Shows, guide: String, color: UIColor) {
         guard let w = attach(), place(id, w) != nil else { return }
         let on = following(id, w)
-        buddy(in: w).ring(id, note: note, color: color, ms: AppGuide.highlightMs(note), reduced: UIAccessibility.isReduceMotionEnabled,
+        buddy(in: w).ring(id, note: note, color: color, ms: shows.ms, stayMs: shows.stayMs, reduced: UIAccessibility.isReduceMotionEnabled,
                           place: on.place, taken: on.taken)
         if !note.isEmpty { GraineGuideStage.announce(AppGuide.spokenNote(guide, note)) }
     }
@@ -431,7 +673,7 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
             return self.place(id, w)
         }, { [weak self, weak w] in
             guard let self = self, let w = w else { return [] }
-            return self.taken(w)
+            return self.taken(in: w)
         })
     }
 
@@ -443,26 +685,46 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
     }
 
     /// What the tag and a note don't cover, where they can help it: the SDK's own controls, the keyboard, and the edges
-    /// the phone keeps to itself (the status bar, the island, the home indicator).
-    private func taken(_ w: UIWindow) -> [AppGuide.Rect] {
+    /// the phone keeps to itself (the status bar, the island, the home indicator). While the chat folds away it counts
+    /// no more, nor a keyboard that leaves with it; the bar does where it is and where it comes to rest, with the room
+    /// there for the answer's words, unless what is ringed has that: the side chosen now is right then.
+    func taken(in w: UIWindow) -> [AppGuide.Rect] {
         let b = w.bounds, safe = w.safeAreaInsets
-        let edges = [
+        var out = [
             CGRect(x: 0, y: 0, width: b.width, height: safe.top),
             CGRect(x: 0, y: b.height - safe.bottom, width: b.width, height: safe.bottom),
             CGRect(x: 0, y: 0, width: safe.left, height: b.height),
             CGRect(x: b.width - safe.right, y: 0, width: safe.right, height: b.height),
         ]
-        return (ownRects(w) + edges + (keyboard.frame.map { [$0] } ?? [])).filter { $0.width > 0 && $0.height > 0 }
-            .map { AppGuide.Rect(x: Double($0.minX), y: Double($0.minY), width: Double($0.width), height: Double($0.height)) }
+        let fold = folding(in: w)
+        if fold?.keyboardLeaves != true, let keys = keyboard.frame { out.append(keys) }
+        if let fold = fold {
+            out += regions(in: w) { $0.stays && !$0.chat }.map(\.at) + fold.to
+            if let bar = fold.to.first {
+                let room = CGFloat(AppGuide.Clear.words)
+                let words = CGRect(x: bar.minX, y: bar.minY - room, width: bar.width, height: room)
+                if ringLast?.intersects(words) != true { out.append(words) }
+            }
+        } else {
+            out += ownRects(w)
+        }
+        return out.filter { $0.width > 0 && $0.height > 0 }.map { AppGuide.Rect($0) }
     }
 
-    /// It rests on what it showed, then fades, the arrow back beside the pointer. The person took over: at once.
-    func rest() {
+    /// It rests on what it showed for as long as `shows` says, then fades, the arrow back beside the pointer. The person
+    /// took over: at once.
+    func rest(_ shows: AppGuide.Shows) {
         acting = false
         let stopped = actedAt.map { $0 != touches } ?? false
         // The pointer may have come or gone while the ring showed something.
         if buddy?.tagged == true { follow() }
-        buddy?.rest(stopped ? 0 : AppGuide.Motion.restMs, back: { [weak self] in self?.followed() != nil ? self?.pointerSpot : nil })
+        buddy?.rest(stopped ? 0 : shows.ms, stayMs: stopped ? 0 : shows.stayMs,
+                    back: { [weak self] in self?.followed() != nil ? self?.pointerSpot : nil })
+    }
+
+    /// What stayed on for the person to read beside a typed answer may go: at once, or when its own time is over.
+    func letGo() {
+        buddy?.letGo()
     }
 
     static func announce(_ words: String) {
@@ -516,17 +778,22 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
         b.ride(to: spot)
     }
 
-    // MARK: The chat steps aside (a phone)
+    // MARK: The chat steps aside
+
+    /// So narrow that the chat and what the guide shows don't both fit: the chat folds away.
+    static func onPhone(_ width: CGFloat) -> Bool { width < 640 }
 
     /**
-     * Before the guide shows the person something (§10.4). On a phone the bar's chat folds back to the bar
-     * (`GraineChat.guideStepAside`). A chat the app shows itself hears `GraineGuide.onStepAside` instead: only while it
+     * Before the guide shows the person something (§10.4). On a phone, and at any width as a sheet or the whole screen,
+     * the bar's chat folds back to the bar (`fold`); an iPad's window and panel stand beside the app
+     * (`uncover`). A chat the app shows itself hears `GraineGuide.onStepAside` instead: only while it
      * is up, and once an answer, so a chat the person opens again stays until they say something new; its conversation
      * is kept 30 seconds past the guide's last action. Answers whether the app was asked during this answer.
      */
     func stepAside(_ graine: GraineInApp?, asked: Bool) -> Bool {
         let chat = graine?.chatIfMade
-        if let w = window ?? attach(), w.bounds.width < 640 { chat?.guideStepAside() }
+        let onPhone = (window ?? attach()).map { Self.onPhone($0.bounds.width) } ?? false
+        if onPhone || chat?.barCovers == true { fold(chat) }
         if asked {
             chat?.guideKeep()
             return true
@@ -535,6 +802,28 @@ final class GraineGuideStage: NSObject, UIGestureRecognizerDelegate {
         hook()
         chat.guideKeep()
         return true
+    }
+
+    /// The bar's chat folds back to the bar; true when it did just now.
+    @discardableResult
+    private func fold(_ chat: GraineChat?) -> Bool {
+        guard let chat = chat else { return false }
+        let was = chat.guideAside
+        chat.guideStepAside()
+        guard !was, chat.guideAside, let w = window ?? attach() else { return false }
+        comesToRest(in: w)
+        return true
+    }
+
+    /// The element is in its place now, and a chat beside the app stands on it, or has its keyboard there: it folds away.
+    private func uncover(_ id: Int, _ graine: GraineInApp?) -> Bool {
+        guard let chat = graine?.chatIfMade, !chat.guideAside, let w = window ?? attach(),
+              let f = GuideRegistry.shared.entry(id)?.place(in: w), chatCovers(f, in: w) else { return false }
+        return fold(chat)
+    }
+
+    func chatCovers(_ f: AppGuide.Rect, in w: UIWindow) -> Bool {
+        (regions(in: w) { $0.chat }.map(\.at) + chatKeyboard(w)).contains { AppGuide.chatCovers(f, AppGuide.Rect(w.bounds), AppGuide.Rect($0)) }
     }
 }
 
@@ -567,7 +856,9 @@ final class GraineGuideScreen: AppGuideScreen {
     private var askedThisAnswer = false
     func guideAnswerBegins() { askedThisAnswer = false }
     func guideStepAside(for action: String) { askedThisAnswer = stage.stepAside(graine, asked: askedThisAnswer) }
-    func guideBringIntoView(_ id: Int, done: @escaping () -> Void) { stage.bringIntoView(id, done: done) }
+    func guideBringIntoView(_ id: Int, uncovered: Bool, done: @escaping () -> Void) {
+        stage.bringIntoView(id, graine, uncovered: uncovered, done: done)
+    }
     var guideList: AppGuide.Rect? { stage.list }
     func guideScrollList(_ direction: AppGuide.ScrollDirection, done: @escaping (Bool) -> Void) { stage.scrollList(direction, done: done) }
     func guideScroll(_ id: Int, by points: Double, done: @escaping (Double) -> Void) {
@@ -580,8 +871,11 @@ final class GraineGuideScreen: AppGuideScreen {
         stage.show(id, guide: name, color: color, doing: doing, press: press, done: done)
     }
 
-    func guideHighlight(_ id: Int, note: String) { stage.highlight(id, note: note, guide: name, color: color) }
-    func guideRest() { stage.rest() }
+    func guideHighlight(_ id: Int, note: String, shows: AppGuide.Shows) {
+        stage.highlight(id, note: note, shows: shows, guide: name, color: color)
+    }
+
+    func guideRest(_ shows: AppGuide.Shows) { stage.rest(shows) }
     func guideTap(_ id: Int) -> Bool { GuideRegistry.shared.entry(id)?.tap() ?? false }
     func guideText(_ id: Int) -> String? { GuideRegistry.shared.entry(id)?.text() }
     func guideType(_ id: Int, _ chunk: String, replacing: Bool) -> String? { GuideRegistry.shared.entry(id)?.type(chunk, replacing: replacing) }
@@ -594,7 +888,10 @@ final class GraineGuideScreen: AppGuideScreen {
         veto(action, done)
     }
 
-    var guideScreenName: String? { graine?.screenName }
+    var guideScreen: GraineScreen? { graine?.screenNow }
+    var guideArriving: Bool { stage.arriving }
+    func guideSendScreen() { graine?.sendScreenNow() }
+    var guideTyped: Bool { graine?.guideTyped == true }
 
     func guideAfter(_ ms: Double, _ block: @escaping () -> Void) {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(ms.rounded())), execute: block)
@@ -631,6 +928,11 @@ final class GuideBuddyView: UIView {
     private var ringReach: Reach?
     /// Until when a highlight keeps the ring.
     private var ringUntil: CFTimeInterval = 0
+    /// Until when a typed conversation keeps what was pointed at or highlighted, with its tag or its note; 0 once it may
+    /// go (`letGo`).
+    private var stays: CFTimeInterval = 0
+    /// Told where the ring is as it is drawn, before its tag and its note are placed; nil as it goes.
+    var drew: ((CGRect?) -> Void)?
     /// The pill is the ring's tag (else the arrow's label), until when, its way to its place and the side it stands on.
     private(set) var tagged = false
     private var tagUntil: CFTimeInterval = 0
@@ -641,6 +943,8 @@ final class GuideBuddyView: UIView {
     /// The ring's note ("" for none), the side of its element it stands on, and the width it was measured for.
     private(set) var note = ""
     private var noteSide = -1
+    /// What is taken around them changed since they were last placed.
+    private var again = false
     private var noteFor: CGFloat = -1
 
     /// Where the arrow's tip is; nil before it was ever shown.
@@ -782,6 +1086,7 @@ final class GuideBuddyView: UIView {
         tagReach = glides ? Reach(from: Self.rect(pill), shown: 1, start: now) : nil
         if ringed != id || !tagged { tagSide = -1 }
         tagged = true
+        stays = 0
         // Never longer than several steps may take: `rest` ends it.
         tagUntil = now + AppGuide.Steps.guardMs / 1000
         say(words, pops: !glides, reduced: reduced)
@@ -796,14 +1101,37 @@ final class GuideBuddyView: UIView {
     }
 
     /**
-     * A rounded ring around an element, keeping to it as it moves, for `ms` from now; `note` beside it ("" for none).
-     * Around this very element already, it stays on: as long as either asked for, and with its note unless this one
-     * says otherwise (nil: it doesn't). Around another, that one's goes, with its tag.
+     * A rounded ring around an element, keeping to it as it moves, for `ms` from now — then up to `stayMs`, until
+     * `letGo` — with `note` beside it ("" for none). Around this very element already, it stays on: as long as either
+     * asked for, and with its note unless this one says otherwise (nil: it doesn't). Around another, that one's goes,
+     * with its tag.
      */
-    func ring(_ id: Int, note words: String?, color c: UIColor, ms: Double, reduced: Bool,
+    func ring(_ id: Int, note words: String?, color c: UIColor, ms: Double, stayMs: Double = 0, reduced: Bool,
               place: @escaping () -> AppGuide.Rect?, taken: @escaping () -> [AppGuide.Rect]) {
-        if ringed != id { tagOff() }
+        if ringed != id {
+            tagOff()
+            stays = 0
+        }
+        stays = max(stays, CACurrentMediaTime() + stayMs / 1000)
         circle(id, note: words, color: c, ms: ms, reduced: reduced, place: place, taken: taken)
+    }
+
+    /// What stayed on may go: at once, or when its own time is over.
+    func letGo() {
+        stays = 0
+    }
+
+    /// What is taken around the element changed: the tag and a note look whether their side is still free.
+    func chooseAgain() {
+        again = true
+    }
+
+    /// The side it stands on, unless something came to stand there: it chooses then.
+    private func side(_ on: Int, beside f: AppGuide.Rect, _ size: AppGuide.Size, _ taken: () -> [AppGuide.Rect]) -> Int {
+        guard again, on >= 0 else { return on }
+        let at = AppGuide.notePlace(f, size, view, side: on, taken: { [] })
+        let there = AppGuide.Rect(x: at.x, y: at.y, width: size.width, height: size.height)
+        return taken().contains { AppGuide.overlaps($0, there) } ? -1 : on
     }
 
     private func circle(_ id: Int, note words: String?, color c: UIColor, ms: Double, reduced: Bool,
@@ -835,8 +1163,8 @@ final class GuideBuddyView: UIView {
     /// The ring, its tag and its note where the element is now; false once their time is up, or the element is gone.
     private func follow(_ place: () -> AppGuide.Rect?, _ taken: () -> [AppGuide.Rect]) -> Bool {
         let now = CACurrentMediaTime()
-        if tagged, now >= tagUntil { tagOff() }
-        guard tagged || now < ringUntil, let f = place() else {
+        if tagged, now >= max(tagUntil, stays) { tagOff() }
+        guard tagged || now < max(ringUntil, stays), let f = place() else {
             ringOff()
             return false
         }
@@ -862,9 +1190,11 @@ final class GuideBuddyView: UIView {
                 ringEdge.path = path
             }
         }
+        drew?(r)
         let inSight = AppGuide.overlaps(f, AppGuide.Rect(x: 0, y: 0, width: view.width, height: view.height))
         if tagged { placeTag(beside: f, inSight, now, taken) }
         placeNote(beside: f, inSight, taken)
+        again = false
         return true
     }
 
@@ -873,7 +1203,8 @@ final class GuideBuddyView: UIView {
         pill.isHidden = !inSight
         guard inSight else { return }
         let size = AppGuide.Size(width: Double(tagSize.width), height: Double(tagSize.height))
-        let at = AppGuide.notePlace(f, size, view, side: tagSide, taken: { taken() + (card.isHidden || note.isEmpty ? [] : [Self.rect(card)]) })
+        let at = AppGuide.notePlace(f, size, view, side: side(tagSide, beside: f, size, taken),
+                                    taken: { taken() + (card.isHidden || note.isEmpty ? [] : [Self.rect(card)]) })
         tagSide = at.side
         tagAt = AppGuide.Rect(x: at.x, y: at.y, width: size.width, height: size.height)
         var r = tagAt
@@ -899,7 +1230,7 @@ final class GuideBuddyView: UIView {
         guard shows else { return }
         if noteFor != bounds.width { measureNote() }
         let size = AppGuide.Size(width: Double(card.bounds.width), height: Double(card.bounds.height))
-        let at = AppGuide.notePlace(f, size, view, side: noteSide, taken: { taken() + (pillAt.map { [$0] } ?? []) })
+        let at = AppGuide.notePlace(f, size, view, side: side(noteSide, beside: f, size, taken), taken: { taken() + (pillAt.map { [$0] } ?? []) })
         noteSide = at.side
         card.frame.origin = CGPoint(x: at.x, y: at.y)
     }
@@ -990,6 +1321,7 @@ final class GuideBuddyView: UIView {
     private func ringOff() {
         ringed = nil
         ringReach = nil
+        drew?(nil)
         tracks.removeValue(forKey: "note")
         tagOff()
         guard !ringHost.isHidden else { return }
@@ -1029,11 +1361,13 @@ final class GuideBuddyView: UIView {
         })
     }
 
-    /// It rests for `ms` on what it showed, then fades — the arrow goes back beside the pointer, when `back` says where
-    /// that is.
-    func rest(_ ms: Double, back: @escaping () -> AppGuide.Point?) {
+    /// It rests for `ms` on what it showed — then up to `stayMs`, until `letGo` — and fades. The arrow goes back beside
+    /// the pointer after `ms`, when `back` says where that is.
+    func rest(_ ms: Double, stayMs: Double = 0, back: @escaping () -> AppGuide.Point?) {
         if tagged {
-            tagUntil = CACurrentMediaTime() + ms / 1000
+            let now = CACurrentMediaTime()
+            tagUntil = now + ms / 1000
+            stays = max(stays, now + stayMs / 1000)
             return
         }
         guard seen > 0 else { return }

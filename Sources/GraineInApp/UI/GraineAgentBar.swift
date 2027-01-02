@@ -118,6 +118,12 @@ struct GraineAgentBarConfig {
     let autoAttach: Bool
     var surface: GraineSurface? = nil
     var onClose: (() -> Void)? = nil
+    /// In a view of its own that the app places (GraineObjCViews), which may end where the bar does: what it draws over
+    /// the app is drawn on the window.
+    var inPlace = false
+    /// The room the bar takes, in points from the lower edge of its area: its own height, with its chat and what rides
+    /// above it, and how far the keyboard has lifted it.
+    var onReach: ((_ height: CGFloat, _ lift: CGFloat) -> Void)? = nil
 }
 
 /// What the bar hears that GraineVoice does not publish: the dashboard's appearance and design, a refused microphone, a misconfiguration.
@@ -206,6 +212,16 @@ private struct GraineBarHeightKey: PreferenceKey {
     }
 }
 
+/// Where the bar and the component above it stand in the window, as far as there is one.
+private struct GraineBarFrameKey: PreferenceKey {
+    static let defaultValue = CGRect.null
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = value.union(nextValue()) }
+
+    static var reader: some View {
+        GeometryReader { Color.clear.preference(key: Self.self, value: $0.size.height > 0 ? $0.frame(in: .global) : .null) }
+    }
+}
+
 struct GraineAgentBarContainer<Accessory: View>: View {
     let graine: GraineInApp
     @ObservedObject var voice: GraineVoice
@@ -221,6 +237,10 @@ struct GraineAgentBarContainer<Accessory: View>: View {
     @State private var offset: CGFloat
     @State private var dragStart: CGFloat? = nil
     @State private var unitHeight: CGFloat = 0
+    /// Where it stands in the window, for what a bar in a view of its own draws on the window.
+    @State private var unitFrame = CGRect.null
+    /// The card with the folded chat's words.
+    @State private var foldedPlace = GuideFoldedPlace()
     /// The surface the customer last switched to; nil until they do (the app's, else the dashboard's, opens).
     @State private var chosen: GraineSurface? = nil
     /// A logo that would not load: the avatar goes back to the letter on the accent until the logo changes.
@@ -229,6 +249,7 @@ struct GraineAgentBarContainer<Accessory: View>: View {
     @State private var chatOnScreen = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.layoutDirection) private var layoutDirection
 
     /// Space kept clear at the top — status bar, notch.
     private let topMargin: CGFloat = 48
@@ -258,15 +279,25 @@ struct GraineAgentBarContainer<Accessory: View>: View {
             }
             // The bar measures the keyboard itself; SwiftUI must not also move it.
             .ignoresSafeArea(.keyboard, edges: .bottom)
-            // A bigger chat window — a sheet, an iPad's panel, the screen — over the app (GraineChatSizes.swift).
-            // Folded away while the guide shows the person something on a phone (`chat.guideAside`).
-            if let t = tokens, let shown = presentation, shown != .window, !chat.guideAside {
-                GraineBigChat(presentation: shown, tokens: t, keyboard: keyboardOverWindow, onClose: closeChat) {
-                    bigChatWindow(t, shown)
+            if !config.inPlace {
+                biggerChat(true)
+            } else {
+                // Cut to the bar's own strip, or out of a finger's reach outside it, in its host's view.
+                GraineWindowLayer(shows: bigChatShown, takes: { biggerChatTakes }) { shown in
+                    AnyView(
+                        ZStack { biggerChat(shown) }
+                            .animation(tokens?.motion.animation(reduceMotion: reduceMotion), value: shown ? presentation : nil)
+                            .animation(tokens?.motion.animation(reduceMotion: reduceMotion), value: chat.guideAside)
+                    )
                 }
-                // The SDK's own: a touch here is never the person taking over from the guide.
-                .background(GraineGuideOwnRegion())
-                .transition(shown == .panel ? .graineRise : .move(edge: .bottom))
+                .frame(width: 0, height: 0)
+                GraineWindowLayer(shows: foldedWords != nil, takes: { foldedPlace.takes }) { shown in
+                    AnyView(
+                        ZStack { foldedCardOverApp(shown) }
+                            .animation(tokens?.motion.animation(reduceMotion: reduceMotion), value: shown && foldedWords != nil)
+                    )
+                }
+                .frame(width: 0, height: 0)
             }
         }
         .animation(tokens?.motion.animation(reduceMotion: reduceMotion), value: presentation)
@@ -276,6 +307,7 @@ struct GraineAgentBarContainer<Accessory: View>: View {
             // While a bar is on screen, a page still loading is the customer's wait (GraineVoice.slowConnect).
             voice.viewerAppeared()
             graine.tapCapture.attach(to: GraineVoice.keyWindow())
+            chat.barCovers = coversApp
             if showsChat && !chat.guideAside { showChat(true) }
         }
         .onDisappear {
@@ -292,6 +324,7 @@ struct GraineAgentBarContainer<Accessory: View>: View {
             showChat(inChat && !chat.guideAside)
             if !inChat { chat.closeConnection() }
         }
+        .onChange(of: coversApp) { chat.barCovers = $0 }
         // The guide folded the chat away, or the person brought it back: it is off the screen meanwhile, and the
         // conversation is kept (GraineChat.guideStepAside).
         .onChange(of: chat.guideAside) { aside in
@@ -310,6 +343,9 @@ struct GraineAgentBarContainer<Accessory: View>: View {
         GraineVoice.keyWindow()?.bounds.size ?? UIScreen.main.bounds.size
     }
 
+    /// A sheet or the whole screen leaves nothing of the app beside it, however wide the screen.
+    private var coversApp: Bool { presentation == .sheet || presentation == .screen }
+
     /// Where the chat goes while the customer is in it: above the bar, a sheet, a panel or the screen; nil on the call.
     private var presentation: ChatWindowLayout.Presentation? {
         guard tokens != nil else { return nil }
@@ -324,6 +360,25 @@ struct GraineAgentBarContainer<Accessory: View>: View {
     private var bigChatShown: Bool {
         if let shown = presentation { return shown != .window && !chat.guideAside }
         return false
+    }
+
+    /// A bigger chat window — a sheet, an iPad's panel, the screen — over the app (GraineChatSizes.swift), while `shown`.
+    /// Folded away while the guide shows the person something it is over (`chat.guideAside`).
+    @ViewBuilder
+    private func biggerChat(_ shown: Bool) -> some View {
+        if shown, bigChatShown, let t = tokens, let presentation = presentation {
+            GraineBigChat(presentation: presentation, tokens: t, keyboard: keyboardOverWindow, onClose: closeChat) {
+                bigChatWindow(t, presentation)
+            }
+            .transition(presentation == .panel ? .graineRise : .move(edge: .bottom))
+        }
+    }
+
+    /// Where the bigger chat window takes touches; nil while there is none.
+    private var biggerChatTakes: CGRect? {
+        guard bigChatShown, let t = tokens, let presentation = presentation else { return nil }
+        return GraineBigChat(presentation: presentation, tokens: t, keyboard: keyboardOverWindow, onClose: {}) { EmptyView() }
+            .takes(rightToLeft: layoutDirection == .rightToLeft)
     }
 
     /// The keyboard's height over the window's bottom edge.
@@ -421,14 +476,17 @@ struct GraineAgentBarContainer<Accessory: View>: View {
         let resting = PlacementMath.clampOffset(Double(offset), placement)
         let lift = keyboardLift(area: area)
         let bottom = PlacementMath.bottomDistance(baseBottom: Double(config.bottomInset), offset: resting, keyboardLift: lift)
+        let foot = PlacementMath.bottomDistance(baseBottom: Double(config.bottomInset), offset: resting, keyboardLift: 0)
         return VStack(spacing: 0) {
             Spacer(minLength: 0)
-            unit(placement: placement, resting: CGFloat(resting))
+            unit(placement: placement, resting: CGFloat(resting), raised: CGFloat(bottom - foot))
         }
         .padding(.horizontal, 12)
         .padding(.bottom, CGFloat(bottom))
         .frame(width: geo.size.width, height: geo.size.height, alignment: .bottom)
         .animation(.easeOut(duration: 0.22), value: lift)
+        // Its shadow falls a little above it.
+        .onChange(of: CGSize(width: lift, height: bottom - lift + Double(unitHeight) + 16)) { config.onReach?($0.height, $0.width) }
     }
 
     /// How much of this area the keyboard covers. 0 when SwiftUI has already moved the area up.
@@ -444,28 +502,32 @@ struct GraineAgentBarContainer<Accessory: View>: View {
 
     /// The bar and what rides above it: one unit, measured and moved together.
     @ViewBuilder
-    private func unit(placement: PlacementMath.Bounds, resting: CGFloat) -> some View {
+    private func unit(placement: PlacementMath.Bounds, resting: CGFloat, raised: CGFloat) -> some View {
+        let stays = GraineGuideOwnRegion(stays: true, raised: raised)
         Group {
             if let t = tokens {
                 VStack(spacing: CGFloat(VoiceBar.stackGap)) {
                     // A component the agent drew sits above everything: it is a thing to act on.
                     // A bigger chat window carries it itself.
                     if !bigChatShown {
-                        GraineWidgetView(graine: graine, inBar: true)
+                        GraineWidgetView(graine: graine, inBar: true).background(stays)
+                            .background(GraineBarFrameKey.reader)
                     }
                     accessory
                     above(t)
-                    designedBar(t, placement: placement, resting: resting)
+                    designedBar(t, placement: placement, resting: resting).background(stays)
+                        .background(GraineBarFrameKey.reader)
                 }
                 // Arrivals rise in the design's motion; nothing moves with none, or under Reduce Motion.
                 .animation(t.motion.animation(reduceMotion: reduceMotion), value: captionLine != nil)
+                .animation(t.motion.animation(reduceMotion: reduceMotion), value: foldedWords != nil)
                 .animation(t.motion.animation(reduceMotion: reduceMotion), value: showsChat)
             } else {
                 VStack(spacing: 8) {
-                    GraineWidgetView(graine: graine, inBar: true)
+                    GraineWidgetView(graine: graine, inBar: true).background(stays)
                     accessory
                     legacyCaption
-                    legacyBar(placement: placement, resting: resting)
+                    legacyBar(placement: placement, resting: resting).background(stays)
                 }
             }
         }
@@ -475,6 +537,7 @@ struct GraineAgentBarContainer<Accessory: View>: View {
         .onPreferenceChange(GraineBarHeightKey.self) { height in
             unitHeight = height
         }
+        .onPreferenceChange(GraineBarFrameKey.self) { unitFrame = $0 }
         // The SDK's own: a touch here is never the person taking over from the guide, and its first flight starts here.
         .background(GraineGuideOwnRegion())
     }
@@ -508,6 +571,11 @@ struct GraineAgentBarContainer<Accessory: View>: View {
     /// The line being said now, on a call, while the captions are on.
     private var captionLine: GraineCaption? {
         VoiceBar.Caption.line(connected: voice.connected, captionsOn: voice.captionsOn, captions: voice.captions)
+    }
+
+    /// The agent's words while the guide has the chat folded away, for as long as that chat is kept.
+    private var foldedWords: AppGuide.FoldedWords? {
+        showsChat && chat.guideAside && chat.online ? AppGuide.foldedWords(chat.turns) : nil
     }
 
     /// What the dashboard offers and which opens — the customer's last switch, else the app's, else the dashboard's.
@@ -559,7 +627,8 @@ struct GraineAgentBarContainer<Accessory: View>: View {
         )
     }
 
-    /// Above the bar: the chat window while the customer is in the chat, else the caption on a call.
+    /// Above the bar: the chat window while the customer is in the chat — its answer's words while the guide has it folded
+    /// away — else the caption on a call.
     @ViewBuilder
     private func above(_ t: GraineThemeTokens) -> some View {
         if showsChat {
@@ -587,11 +656,43 @@ struct GraineAgentBarContainer<Accessory: View>: View {
                 // Back to the call where there is one; a chat-only agent's chevron closes the bar.
                 onCollapse: closeChat
             )
+            .background(GraineGuideOwnRegion(stays: !GraineGuideStage.onPhone(screenSize.width), chat: true))
             .transition(.graineRise)
+            } else if let words = foldedWords, !config.inPlace {
+                foldedCard(t, words).transition(.graineRise)
             }
         } else if let line = captionLine {
             GraineCaptionCard(tokens: t, type: type(t), accent: accent(t), line: line)
                 .transition(.graineRise)
+        }
+    }
+
+    private func foldedCard(_ t: GraineThemeTokens, _ words: AppGuide.FoldedWords) -> some View {
+        GraineFoldedCard(
+            tokens: t, type: type(t), accent: accent(t), words: words,
+            motion: t.motion.animation(reduceMotion: reduceMotion), place: foldedPlace, onTap: { chat.guideBringBack() }
+        )
+    }
+
+    /// The same card over the app, above a bar in a view of its own. In that view Compose would cut the app away under
+    /// it, and keep it cut — what the guide rings with it — while the card gives way.
+    @ViewBuilder
+    private func foldedCardOverApp(_ shown: Bool) -> some View {
+        if shown, let t = tokens, let words = foldedWords, !unitFrame.isNull {
+            let (left, right) = (unitFrame.minX, screenSize.width - unitFrame.maxX)
+            let mirrored = layoutDirection == .rightToLeft
+            GeometryReader { _ in
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    foldedCard(t, words).background(GraineGuideOwnRegion())
+                }
+                .padding(.leading, mirrored ? right : left)
+                .padding(.trailing, mirrored ? left : right)
+                .padding(.bottom, screenSize.height - unitFrame.minY + CGFloat(VoiceBar.stackGap))
+                .frame(width: screenSize.width, height: screenSize.height)
+            }
+            .ignoresSafeArea()
+            .transition(.graineRise)
         }
     }
 
@@ -697,7 +798,7 @@ struct GraineAgentBarContainer<Accessory: View>: View {
     /// The status: caption size, the body family at `weights.body`, `textMuted` — after the meter while it listens or speaks; the loader while it waits.
     @ViewBuilder
     private func designedStatus(_ t: GraineThemeTokens, _ status: VoiceBarStatus.Line) -> some View {
-        if status.waiting != nil {
+        if status.waiting != nil && !chat.guideAside {
             GraineLoaderLabel(
                 look: loader,
                 color: Color.graineHex(loader.color ?? t.colors.accent),

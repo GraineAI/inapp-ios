@@ -53,6 +53,8 @@ enum AppGuide {
         static let restMs = 1_600.0
         static let fadeMs = 220.0
         static let highlightMs = 2_400.0
+        /// In a typed conversation no voice goes with the ring: what the guide pointed at or highlighted keeps it this long at most.
+        static let stayMs = 30_000.0
         /// A note beside the ring: its card is at most this wide. It, and the tag, stand this far from the element.
         static let noteWide = 260.0
         static let noteGap = 14.0
@@ -165,6 +167,24 @@ enum AppGuide {
         note.isEmpty ? Motion.highlightMs : max(Motion.highlightMs, Motion.noteReadMs + Motion.noteCharMs * Double(note.count))
     }
 
+    /// How long an action's ring stays, with its tag or its note: `ms`; then, in a typed conversation, up to `stayMs`.
+    struct Shows: Equatable {
+        var ms: Double
+        var stayMs: Double
+    }
+
+    /**
+     * How long an action's ring stays, with its tag or its note, once the guide has shown what it was asked to (a
+     * highlight's counts from its start). In a typed conversation what it pointed at or highlighted stays on, so it is
+     * still there when the answer is read: that ends — never before `ms` — with a touch of the person's own, when they
+     * open the chat again or say something new, when the guide shows something else, and with the element or the
+     * conversation. What only said what the guide was doing ("Tapping Continue") goes as in a call.
+     */
+    static func showsFor(_ name: String, _ note: String, typed: Bool) -> Shows {
+        let shows = name == "page_point" || name == "page_highlight"
+        return Shows(ms: name == "page_highlight" ? highlightMs(note) : Motion.restMs, stayMs: typed && shows ? Motion.stayMs : 0)
+    }
+
     /**
      * The line of the ring around an element: `out` beyond it and `line` thick. Where the element ends on the screen,
      * so does its ring: a row as wide as the phone has a whole one, just inside the edges. One that runs off the screen
@@ -252,6 +272,27 @@ enum AppGuide {
         let name = oneLine(element)
         guard let doing = doing else { return "\(guide) is pointing at \(name)" }
         return "\(guide) is \(doing.words.lowercased()) \(name)"
+    }
+
+    // MARK: - 10.4 The chat, folded away
+
+    /// The agent's words above the bar while the guide has the chat folded away; `live`: still arriving.
+    struct FoldedWords: Equatable {
+        var text: String
+        var live: Bool
+    }
+
+    /**
+     * The words above the bar while the guide has the chat folded away: the agent's latest since the person's last, on
+     * one line and without the marks of their formatting. nil while there are none: the bar alone says the chat is there.
+     */
+    static func foldedWords(_ turns: [GraineChatTurn]) -> FoldedWords? {
+        for t in turns.reversed() {
+            guard t.role == .agent, !t.restored, t.channel != .voice else { return nil }
+            let text = oneLine(ChatMarkdown.plainText(ChatMarkdown.blocks(t.text, live: t.live)))
+            if !text.isEmpty { return FoldedWords(text: text, live: t.live) }
+        }
+        return nil
     }
 
     // MARK: - 10.4 Beside the person's own pointer (an iPad)
@@ -1021,6 +1062,68 @@ enum AppGuide {
         took ? ok(["to": to], "Opened \(quote(to)).") : refused("not_a_page", ["to": to], "\(quote(to)) isn't a screen the app opens.")
     }
 
+    /**
+     * After a tap, or a screen the app's router opened, the screen is read back before the answer leaves, as a field is
+     * after typing: the agent then hears what the tap did, not only that it tapped. The guide looks every `lookMs`, and
+     * answers once what the agent would see has been the same for `stillMs` and no screen is on its way in (ScreenRest)
+     * — at most `mostMs` later, and within `answerMs` of the request: before a conversation answers in the app's place
+     * that the action did not finish (`CallWire.actionAnswerMs`).
+     */
+    enum ReadBack {
+        static let lookMs = 40.0
+        static let stillMs = 120.0
+        static let mostMs = 1_000.0
+        static let answerMs = 5_300.0
+    }
+
+    /// Whether the screen is read back before this answer leaves: a tap ran, or the router opened a screen — in several
+    /// steps, when the last one done was either. Not when the person took over, or the time had run out.
+    static func readsScreenBack(_ name: String, _ r: GraineActionResult) -> Bool {
+        if name == "page_click" || name == "page_navigate" { return r.status == .ok }
+        let why = r.data["reason"] as? String
+        guard name == "page_steps", why != "taken_over", why != "late" else { return false }
+        let last = (r.data["steps"] as? [[String: Any]])?.last { $0["status"] as? String == "ok" }?["action"] as? String
+        return last == "click" || last == "navigate"
+    }
+
+    /// How long the screen may be looked at, so long after the request came.
+    static func screenLookMs(sinceRequest ms: Double) -> Double {
+        clamp(ReadBack.answerMs - ms, 0, ReadBack.mostMs)
+    }
+
+    /// The screen at rest, look by look: nothing on its way in, and the same seen for `stillMs` — or `mostMs` gone.
+    struct ScreenRest<Seen: Equatable> {
+        private let mostMs: Double
+        private var since = 0.0
+        private var seen: Seen?
+
+        init(mostMs: Double = ReadBack.mostMs) {
+            self.mostMs = mostMs
+        }
+
+        /// One look, so long after the first: what the agent would see, and whether another screen is still on its way in.
+        mutating func look(at: Double, _ now: Seen, moving: Bool) -> Bool {
+            if moving || now != seen {
+                since = at
+                seen = moving ? nil : now
+            }
+            return at >= mostMs || (!moving && at - since >= ReadBack.stillMs)
+        }
+    }
+
+    /// The answer as it leaves: when the app's screen is another one than the request found, it says which, by its title
+    /// when it has one, and names it in `data.screen`.
+    static func withScreen(_ r: GraineActionResult, was: GraineScreen?, now: GraineScreen?) -> GraineActionResult {
+        guard let now = now else { return r }
+        if let was = was, was.screen == now.screen, (was.title ?? "") == (now.title ?? "") { return r }
+        let name = oneLine(now.screen), title = oneLine(now.title ?? "")
+        let words = cut(title.isEmpty ? name : title, Limits.elementName)
+        if words.isEmpty { return r }
+        var data = r.data
+        data["screen"] = cut(name.isEmpty ? words : name, Limits.elementName)
+        return GraineActionResult(status: r.status, message: "\(r.message) The screen is now \(quote(words)).", data: data)
+    }
+
     enum ScrollDirection: String {
         case up, down, top, bottom
     }
@@ -1073,6 +1176,57 @@ enum AppGuide {
         }
         .sorted { $0.at == $1.at ? $0.id < $1.id : $0.at < $1.at }
         .map(\.id)
+    }
+
+    /// The bar floats over the app, so a list runs on under it, and the agent's words stand above it (`words`: two lines
+    /// of them). What the guide is about to show comes to stand `gap` clear of both, when its list can go that far.
+    enum Clear {
+        static let words = 60.0
+        static let gap = 24.0
+    }
+
+    /// A part of a list's height, on the screen.
+    private typealias Part = (low: Double, high: Double)
+
+    /**
+     * How far the list an element is in has to go on (down is more than 0) for the element to stand clear of the SDK's
+     * own bars, and of the words above them: into the free part of the list, above a bar or below it, that is nearest
+     * and tall enough; with none, its start goes to the top of the tallest. 0 when no bar is in its way: it stands
+     * clear, or the list would bring it to the same place without one. `list`: where the list shows, or the whole screen
+     * for a mark that moves its list itself.
+     */
+    static func clearBy(_ frame: Rect, _ list: Rect, _ bars: [Rect]) -> Double {
+        let whole: Part = (list.y, list.y + list.height)
+        var free = [whole]
+        for b in bars where b.x < frame.x + frame.width && frame.x < b.x + b.width {
+            free = free.flatMap { p -> [Part] in
+                let above: Part = (p.low, min(p.high, b.y - Clear.words)), below: Part = (max(p.low, b.y + b.height), p.high)
+                return [above, below].filter { $0.high > $0.low }
+            }
+        }
+        let by = goInto(frame, free)
+        return abs(by - goInto(frame, [whole])) < 1 ? 0 : by
+    }
+
+    private static func goInto(_ frame: Rect, _ parts: [Part]) -> Double {
+        let gap = Clear.gap, start = frame.y, end = frame.y + frame.height
+        if parts.contains(where: { start >= $0.low && end <= $0.high }) { return 0 }
+        let fits = parts.filter { frame.height + 2 * gap <= $0.high - $0.low }
+            .map { start - gap < $0.low ? start - gap - $0.low : end + gap - $0.high }
+        if let near = fits.min(by: { abs($0) < abs($1) }) { return near }
+        guard let tallest = parts.max(by: { $0.high - $0.low < $1.high - $1.low }) else { return 0 }
+        // One that fills it stays as it is.
+        return start <= tallest.low && end >= tallest.high ? 0 : start - gap - tallest.low
+    }
+
+    /// A chat beside the app — on a wide screen, its window above the bar or its panel — stands on what the guide is about to
+    /// show: the middle of what the screen has of the element is under it. It folds away then, as a phone's does.
+    static func chatCovers(_ frame: Rect, _ view: Rect, _ chat: Rect) -> Bool {
+        let left = max(frame.x, view.x), right = min(frame.x + frame.width, view.x + view.width)
+        let top = max(frame.y, view.y), bottom = min(frame.y + frame.height, view.y + view.height)
+        if right <= left || bottom <= top { return false }
+        let x = (left + right) / 2, y = (top + bottom) / 2
+        return x >= chat.x && x <= chat.x + chat.width && y >= chat.y && y <= chat.y + chat.height
     }
 
     static func scrolledAnswer(_ direction: ScrollDirection?, moved: Bool) -> GraineActionResult {

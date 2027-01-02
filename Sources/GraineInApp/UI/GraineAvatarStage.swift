@@ -436,5 +436,10 @@ public final class GraineAvatarStageViewController: UIHostingController<GraineAv
     public required init?(coder: NSCoder) {
         fatalError("GraineAvatarStageViewController is made in code")
     }
+
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        view.graineOpensItsWrapper()
+    }
 }
 #endif

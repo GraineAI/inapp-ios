@@ -287,7 +287,7 @@ public final class GraineChat: ObservableObject {
         graine.onMain {
             self.openedSize = size
             self.appOpens += 1
-            self.guideAside = false
+            self.guideBringBack()
             // The app shows the chat (its own UI, or the bar it moves): it stays until the app closes it.
             self.connection.shown(true)
             self.connectOpen()
@@ -335,6 +335,9 @@ public final class GraineChat: ObservableObject {
         barShowing = on
     }
 
+    /// The bar's chat covers the app, however wide the screen: a sheet, or all of the screen. Main thread.
+    var barCovers = false
+
     /// A chat the app shows itself is up — open, and not on the bar — so the guide asks the app to step it aside
     /// (`GraineGuide.onStepAside`). Main thread.
     var guideAppChatUp: Bool { isOpen && !barShowing }
@@ -345,7 +348,7 @@ public final class GraineChat: ObservableObject {
     }
 
     /**
-     * The guide is about to show the person something on a phone: the bar's chat folds away — unless the person
+     * The guide is about to show the person something the bar's chat is over: the chat folds away — unless the person
      * brought it back during this answer — and the conversation is kept 30 seconds past the guide's last action.
      * Main thread.
      */
@@ -357,8 +360,10 @@ public final class GraineChat: ObservableObject {
         connection.keep(for: GraineChat.guideKeepSeconds)
     }
 
-    /// One tap on the bar brings the chat back; it stays until the person says something new. Main thread.
+    /// One tap on the bar — or the app's own `open` — brings the chat back; it stays until the person says something
+    /// new, and what the guide left for them to read beside the folded chat goes. Main thread.
     func guideBringBack() {
+        graine.guideLetGo()
         guard guideAside else { return }
         guideAside = false
         guideHeld = true
@@ -396,8 +401,10 @@ public final class GraineChat: ObservableObject {
     public func send(_ text: String) {
         graine.onMain {
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            // Something new from the person: the guide's next answer may fold the chat away again.
+            // Something new from the person: the guide's next answer may fold the chat away again, and what it showed for
+            // the last one has been read.
             self.guideHeld = false
+            self.graine.guideLetGo()
             if !self.isOpen {
                 self.graine.takeConversation(for: .chat)
                 self.isOpen = true

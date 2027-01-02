@@ -198,6 +198,7 @@ public final class GraineAvatarView: UIView {
 
     public override func layoutSubviews() {
         super.layoutSubviews()
+        graineOpensItsWrapper()
         hosted?.frame = bounds
         GraineAvatar.shared.slotsChanged()
     }

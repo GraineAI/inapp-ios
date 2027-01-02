@@ -46,8 +46,9 @@ protocol AppGuideScreen: AnyObject {
     func guideAnswerBegins()
     /// Before the guide shows the person something: the SDK's chat steps aside where it covers the screen.
     func guideStepAside(for action: String)
-    /// The element brought into view by its scroll view; `done` once it is still.
-    func guideBringIntoView(_ id: Int, done: @escaping () -> Void)
+    /// The element brought into view by its scroll view; `done` once it is still. `uncovered`: a chat beside the app that
+    /// stands on it there folds away.
+    func guideBringIntoView(_ id: Int, uncovered: Bool, done: @escaping () -> Void)
     /// The screen's own scroll view, its main list, where it shows now; nil without one.
     var guideList: AppGuide.Rect? { get }
     /// That list scrolled; `done(moved)` once it is still.
@@ -57,10 +58,10 @@ protocol AppGuideScreen: AnyObject {
     /// The element shown, and what the guide is doing said beside it (then the tap when `press`); `done(false)` when the
     /// person touched first.
     func guideShow(_ id: Int, doing: AppGuide.Doing?, press: Bool, done: @escaping (Bool) -> Void)
-    /// A ring around the element, with a few words of the guide's own beside it ("" for none).
-    func guideHighlight(_ id: Int, note: String)
-    /// It rests on what it showed, then fades.
-    func guideRest()
+    /// A ring around the element, with a few words of the guide's own beside it ("" for none), for as long as `shows` says.
+    func guideHighlight(_ id: Int, note: String, shows: AppGuide.Shows)
+    /// It stays on what it showed for as long as `shows` says, then fades.
+    func guideRest(_ shows: AppGuide.Shows)
     /// Its tap action run: false when it has none any more.
     func guideTap(_ id: Int) -> Bool
     /// What the field holds now; nil when it is gone.
@@ -76,8 +77,14 @@ protocol AppGuideScreen: AnyObject {
     func guideOpen(_ to: String, done: @escaping (Bool) -> Void)
     /// The app's veto, asked: `done(allowed)` — no veto is a yes. The runner holds the time limit.
     func guideVeto(_ action: GraineGuideAction, done: @escaping (Bool) -> Void)
-    /// The screen the app set, for the veto.
-    var guideScreenName: String? { get }
+    /// The screen the app reported (`setScreen`); nil before it reports one.
+    var guideScreen: GraineScreen? { get }
+    /// Another of the app's screens is on its way in.
+    var guideArriving: Bool { get }
+    /// The screen goes to the agent now, when it hasn't been sent it as it is.
+    func guideSendScreen()
+    /// The conversation is typed, not a call: no voice goes with what the guide shows.
+    var guideTyped: Bool { get }
     /// A moment later, on the main thread.
     func guideAfter(_ ms: Double, _ block: @escaping () -> Void)
     /// Milliseconds on a clock that only goes forward.
@@ -94,7 +101,8 @@ extension AppGuideScreen {
 /**
  * THE GUIDE'S ACTIONS, RUN (contract §10.5–10.7) — every one checked in the website's order (AppGuide.refusalFor),
  * asked of the app's veto, then shown and done through the screen, and always answered. `page_steps` runs several in
- * one answer within its budget. Main thread.
+ * one answer within its budget. After a tap or an opened screen the screen is read back, and it goes to the agent before
+ * the answer: the agent hears what the tap did, not only that it tapped. Main thread.
  */
 final class AppGuideRunner {
     private let screen: AppGuideScreen
@@ -112,14 +120,43 @@ final class AppGuideRunner {
 
     /// One action, asked for by the agent. `done` exactly once.
     func run(_ name: String, _ arguments: [String: Any], done: @escaping (GraineActionResult) -> Void) {
+        let asked = screen.guideNowMs()
+        let was = screen.guideScreen
         var answered = false
-        let once: (GraineActionResult) -> Void = { r in
+        let once: (GraineActionResult) -> Void = { [weak self] r in
             if answered { return }
             answered = true
-            done(r)
+            guard let self = self else { return done(r) }
+            // Held until it has answered: what is done is answered, whatever goes off meanwhile.
+            self.readBack(name, r, asked: asked) { [self] in
+                // The screen first: what the agent reads next is what this left.
+                self.screen.guideSendScreen()
+                done(AppGuide.withScreen(r, was: was, now: self.screen.guideScreen))
+            }
         }
         screen.guideAnswerBegins()
         run(name, arguments, alive: { true }, done: once)
+    }
+
+    /// What the agent would see of the app's screen: what the app reported of it, and the marks on it.
+    private struct Seen: Equatable {
+        let screen: GraineScreen?
+        let page: AppGuide.Snapshot
+    }
+
+    /// After a tap, or a screen the router opened, the screen is read back as a field is after typing: looked at until it
+    /// is at rest, then `done`; at once after anything else.
+    private func readBack(_ name: String, _ r: GraineActionResult, asked: Double, done: @escaping () -> Void) {
+        let from = screen.guideNowMs()
+        let most = AppGuide.readsScreenBack(name, r) ? AppGuide.screenLookMs(sinceRequest: from - asked) : 0
+        guard most > 0 else { return done() }
+        var rest = AppGuide.ScreenRest<Seen>(mostMs: most)
+        func look() {
+            let now = Seen(screen: screen.guideScreen, page: snapshot())
+            if rest.look(at: screen.guideNowMs() - from, now, moving: screen.guideArriving) { return done() }
+            screen.guideAfter(AppGuide.ReadBack.lookMs) { look() }
+        }
+        look()
     }
 
     // MARK: - One action
@@ -149,7 +186,7 @@ final class AppGuideRunner {
                 done(AppGuide.scrolledAnswer(nil, moved: true))
                 return
             }
-            veto(GraineGuideAction(name: name, ref: nil, target: nil, screen: screen.guideScreenName, arguments: args)) { [weak self] ok in
+            veto(GraineGuideAction(name: name, ref: nil, target: nil, screen: screen.guideScreen?.screen, arguments: args)) { [weak self] ok in
                 guard let self = self else { return }
                 guard ok else { return done(AppGuide.vetoedAnswer([:])) }
                 if let direction = direction, name == "page_scroll" {
@@ -171,7 +208,7 @@ final class AppGuideRunner {
             if case .answer(let said) = c { return done(said) }
             choice = c
         }
-        let action = GraineGuideAction(name: name, ref: found.ref, target: t.name, screen: screen.guideScreenName, arguments: args)
+        let action = GraineGuideAction(name: name, ref: found.ref, target: t.name, screen: screen.guideScreen?.screen, arguments: args)
         veto(action) { [weak self] ok in
             guard let self = self else { return }
             guard ok else { return done(AppGuide.vetoedAnswer(["ref": found.ref, "name": AppGuide.cut(AppGuide.oneLine(t.name), AppGuide.Limits.elementName)])) }
@@ -191,20 +228,23 @@ final class AppGuideRunner {
     ) {
         let id = t.id
         let acting = name == "page_click" || name == "page_fill" || name == "page_select"
-        if name != "page_read" { screen.guideStepAside(for: name) }
+        // Reading shows the person nothing that a chat could be in the way of.
+        let shows = name != "page_read"
+        if shows { screen.guideStepAside(for: name) }
         let touches = screen.guideTouches
+        // Answered, and what was shown rests a moment — or stays to be read beside a typed answer.
         let finish: (GraineActionResult) -> Void = { [weak self] r in
-            self?.screen.guideRest()
+            if let screen = self?.screen { screen.guideRest(AppGuide.showsFor(name, "", typed: screen.guideTyped)) }
             done(r)
         }
-        screen.guideBringIntoView(id) { [weak self] in
+        screen.guideBringIntoView(id, uncovered: shows) { [weak self] in
             guard let self = self else { return }
             guard alive() else { return finish(AppGuide.takenOverAnswer(t, ref)) }
             if name == "page_highlight" || name == "page_scroll" {
                 guard let now = self.fresh(id) else { return done(AppGuide.leftAnswer(t, ref)) }
                 guard name == "page_highlight" else { return done(AppGuide.doneAnswer(name, now, ref)) }
                 let note = AppGuide.noteText(args["note"])
-                self.screen.guideHighlight(id, note: note)
+                self.screen.guideHighlight(id, note: note, shows: AppGuide.showsFor(name, note, typed: self.screen.guideTyped))
                 return done(AppGuide.highlightedAnswer(now, ref, note: note))
             }
             let doing: AppGuide.Doing?
@@ -233,8 +273,8 @@ final class AppGuideRunner {
                     guard let choice = choice, self.screen.guideChoose(id, choice) else { return finish(AppGuide.leftAnswer(now, ref)) }
                     self.screen.guideAfter(AppGuide.Motion.settleMs) { [weak self] in
                         guard let self = self else { return }
-                        let shows = AppGuide.choiceShows(self.fresh(id), now.options ?? [], choice)
-                        finish(AppGuide.choseAnswer(now, ref, choice, took: shows))
+                        let took = AppGuide.choiceShows(self.fresh(id), now.options ?? [], choice)
+                        finish(AppGuide.choseAnswer(now, ref, choice, took: took))
                     }
                 default:
                     self.type(now, ref, args["value"], touches: touches, alive: alive, done: finish)
@@ -339,7 +379,7 @@ final class AppGuideRunner {
         case .answer(let said):
             done(said)
         case .to(let to):
-            veto(GraineGuideAction(name: "page_navigate", ref: nil, target: nil, screen: screen.guideScreenName, arguments: args)) { [weak self] ok in
+            veto(GraineGuideAction(name: "page_navigate", ref: nil, target: nil, screen: screen.guideScreen?.screen, arguments: args)) { [weak self] ok in
                 guard let self = self else { return }
                 guard ok else { return done(AppGuide.vetoedAnswer(["to": to])) }
                 self.screen.guideStepAside(for: "page_navigate")

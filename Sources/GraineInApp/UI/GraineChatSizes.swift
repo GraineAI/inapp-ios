@@ -20,6 +20,8 @@ import UIKit
  * and the bar would hang up the chat it is showing), and the bar already
  * lives above the app at its root. Laid out from the key window's size and
  * safe areas, ignoring the safe area of whatever the app mounted the bar in.
+ * A bar in a view of its own that the app places (Compose Multiplatform, an
+ * Objective-C app) has it drawn on the window (GraineWindowLayer.swift).
  */
 struct GraineBigChat<Content: View>: View {
     let presentation: ChatWindowLayout.Presentation
@@ -39,11 +41,14 @@ struct GraineBigChat<Content: View>: View {
     private var bottomPad: CGFloat { keyboard > 0 ? keyboard : safe.bottom }
 
     var body: some View {
-        Group {
+        // From the screen's corner, never centred in the room left to it: with the keyboard up SwiftUI takes its height
+        // off that room, `keyboard` is already the chat's own account of it, and the header left the screen.
+        // The guide knows each for the SDK's own: a touch there is never the person taking over from it.
+        GeometryReader { _ in
             switch presentation {
-            case .sheet: sheet
+            case .sheet: sheet.background(GraineGuideOwnRegion(chat: true))
             case .panel: panel
-            default: fullScreen
+            default: fullScreen.background(GraineGuideOwnRegion(chat: true))
             }
         }
         .ignoresSafeArea()
@@ -88,6 +93,8 @@ struct GraineBigChat<Content: View>: View {
                         }
                     }
             )
+            // The sheet as a whole is modal: on a plain stack each element would be, and VoiceOver be left with the last.
+            .accessibilityElement(children: .contain)
             .accessibilityAddTraits(.isModal)
         }
         .frame(width: screen.width, height: screen.height)
@@ -114,15 +121,30 @@ struct GraineBigChat<Content: View>: View {
 
     // MARK: Panel
 
-    private var panel: some View {
+    /// The panel's own size: shorter while the keyboard leaves it less room.
+    private var panelSize: CGSize {
         let size = ChatWindowLayout.panelSize(height: Double(screen.height))
-        let inset = CGFloat(ChatWindowLayout.panelInset)
-        let room = max(0, screen.height - safe.top - safe.bottom - 2 * inset - keyboard)
+        let room = max(0, screen.height - safe.top - safe.bottom - 2 * CGFloat(ChatWindowLayout.panelInset) - keyboard)
+        return CGSize(width: CGFloat(size.width), height: min(CGFloat(size.height), room))
+    }
+
+    private var panel: some View {
+        let (size, inset) = (panelSize, CGFloat(ChatWindowLayout.panelInset))
         return content()
-            .frame(width: CGFloat(size.width), height: min(CGFloat(size.height), room))
+            .frame(width: size.width, height: size.height)
+            // Only the panel: the app is in reach round it, for the person and for the guide.
+            .background(GraineGuideOwnRegion(chat: true))
             .padding(.trailing, inset + safe.right)
             .padding(.bottom, inset + max(safe.bottom, keyboard))
             .frame(width: screen.width, height: screen.height, alignment: .bottomTrailing)
+    }
+
+    /// Where a touch is the chat's, in the window's points: everywhere but around a panel, which leaves the app in reach.
+    func takes(rightToLeft: Bool) -> CGRect {
+        guard presentation == .panel else { return .infinite }
+        let (size, side) = (panelSize, CGFloat(ChatWindowLayout.panelInset) + safe.right)
+        let bottom = screen.height - CGFloat(ChatWindowLayout.panelInset) - max(safe.bottom, keyboard)
+        return CGRect(x: rightToLeft ? side : screen.width - side - size.width, y: bottom - size.height, width: size.width, height: size.height)
     }
 
     // MARK: Screen
@@ -152,6 +174,8 @@ struct GraineBigChat<Content: View>: View {
         }
         .frame(width: screen.width, height: screen.height)
         .background(Color.graineHex(tokens.chatOrClassic.bottomFill))
+        // As a whole, like the sheet.
+        .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
     }
 
